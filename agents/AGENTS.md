@@ -35,6 +35,8 @@ End each task with:
 
 Skip the headings when the whole reply fits in 2–3 sentences. For questions, answer in the first sentence.
 
+When referring to a specific commit in a reply to me, use its title. Include the hash if I ask for it or need it to identify the commit unambiguously.
+
 Leave out what the diff, commits, or tool output already show, and how you did the work unless it changes what I should do. Put unrelated findings in **Needs you** as a single line, or leave them out.
 
 ## Coding Preferences
