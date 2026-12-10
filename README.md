@@ -105,8 +105,10 @@ Help, `--version`, and `rig self update` skip the notice.
 | [`src/rig/`](src/rig/) | The `rig` CLI package. |
 
 Templates render the personal instructions at `~/.agents/AGENTS.md`,
-`~/.codex/AGENTS.md`, `~/.cursor/rules/personal.mdc` (always applied), and
-`~/.claude/CLAUDE.md`. The Codex template assumes the default `~/.codex`.
+`~/.codex/AGENTS.md`, `~/.cursor/rules/personal.mdc` (always applied),
+`~/.claude/CLAUDE.md`, and `~/.gemini/GEMINI.md`, plus a discovery manifest at
+`~/.gemini/config/skills.json` pointing Antigravity at `~/.agents/skills/`. The
+Codex template assumes the default `~/.codex`.
 Keep checkout paths in local configuration. For example, the current Fedora
 machine sets `sourceDir = "/home/lplata/Code/rig"`.
 
@@ -209,6 +211,13 @@ versions also read a project's `AGENTS.md` when no project `CLAUDE.md` takes
 precedence; check `/memory` in Claude Code to see loaded instructions. Claude
 uses `~/.claude/skills/` for personal skills. Rig maintains selected copies there;
 unlisted Claude skills remain untouched.
+
+Antigravity reads personal instructions from `~/.gemini/GEMINI.md` (also read by
+Gemini CLI) and workspace instructions from a repository's `AGENTS.md` or
+`GEMINI.md`. For global skills, Rig renders `~/.gemini/config/skills.json`
+pointing at `~/.agents/skills/` so Antigravity loads the shared skills directly
+without keeping a separate copy; Antigravity-only skills can still live in
+`~/.gemini/config/skills/`.
 
 `agents/skills/unslop/SKILL.md` is the first custom skill, forked from the
 installed `cursor/plugins` version. Edit this source in rig, then run
