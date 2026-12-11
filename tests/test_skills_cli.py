@@ -261,6 +261,24 @@ def test_unreadable_checkout_paths_stop_with_recovery_step(tmp_path: Path):
     assert "Traceback" not in result.stderr
 
 
+def test_invalid_utf8_chezmoi_output_stops_with_recovery_step(tmp_path: Path):
+    script = tmp_path / "bad_chezmoi.py"
+    script.write_text("import sys\nsys.stdout.buffer.write(b'\\xff\\xfe')\n")
+    if os.name == "nt":
+        (tmp_path / "chezmoi.cmd").write_text(f'@"{sys.executable}" "{script}" %*\n')
+    else:
+        launcher = tmp_path / "chezmoi"
+        launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
+        launcher.chmod(0o755)
+    fake_tool(tmp_path, "uv")
+
+    result = rig("skills", "sync", env=dict(os.environ, PATH=str(tmp_path)))
+
+    assert result.returncode == 1
+    assert "chezmoi doctor" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
 def test_skills_resolves_working_tree_and_dest_dir_from_chezmoi_config(tmp_path: Path):
     tools = tmp_path / "bin"
     checkout = tmp_path / "checkout"

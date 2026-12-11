@@ -19,6 +19,7 @@ SET_UP = "Set up Rig with `rig init` and try again."
 def run_engine(command: str, *flags: str) -> int:
     """Run `skills.py <command>` from chezmoi's working tree against its destination."""
     name = f"skills {command}"
+    # Check chezmoi before uv so a bare device reports chezmoi first, and uv before running chezmoi.
     chezmoi.find(name, "chezmoi")
     uv = chezmoi.find(name, "uv")
     checkout = chezmoi.inspect(name)

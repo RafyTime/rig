@@ -67,12 +67,10 @@ def launch(
     *,
     capture: bool = False,
     env: dict[str, str] | None = None,
-) -> subprocess.CompletedProcess[str]:
+) -> subprocess.CompletedProcess[bytes]:
     """Run a tool `find` located, reporting a failed start as a DependencyError."""
     try:
-        return subprocess.run(
-            argv, capture_output=capture, encoding="utf-8", env=env, check=False
-        )
+        return subprocess.run(argv, capture_output=capture, env=env, check=False)
     except OSError as error:
         raise DependencyError(
             f"rig {command} could not start {tool} at {argv[0]}: {error}. "
@@ -97,9 +95,18 @@ def output(command: str, *args: str, recovery: str = DOCTOR) -> str:
     executable = find(command, "chezmoi")
     result = launch(command, "chezmoi", [executable, *args], capture=True)
     if result.returncode != 0:
-        reason = result.stderr.strip() or f"exit status {result.returncode}"
+        reason = (
+            result.stderr.decode("utf-8", errors="replace").strip()
+            or f"exit status {result.returncode}"
+        )
         raise ChezmoiError(f"`chezmoi {' '.join(args)}` failed ({reason}). {recovery}")
-    return result.stdout
+    try:
+        return result.stdout.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ChezmoiError(
+            f"rig {command} could not decode output from `chezmoi {' '.join(args)}` "
+            f"({error}). {recovery}"
+        ) from error
 
 
 def inspect(command: str) -> Checkout:
