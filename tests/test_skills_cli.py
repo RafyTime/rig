@@ -244,8 +244,8 @@ def test_unresolvable_checkout_stops_with_recovery_step(tmp_path: Path):
     result = rig("skills", "update", env=dict(os.environ, PATH=str(tmp_path)))
 
     assert result.returncode == 1
-    assert "rig skills update could not find the active Rig checkout" in result.stderr
-    assert "rig init" in result.stderr
+    assert "dump-config" in result.stderr
+    assert "chezmoi doctor" in result.stderr
     assert "Traceback" not in result.stderr
 
 
@@ -257,7 +257,83 @@ def test_unreadable_checkout_paths_stop_with_recovery_step(tmp_path: Path):
 
     assert result.returncode == 1
     assert "rig skills sync could not read" in result.stderr
+    assert "chezmoi doctor" in result.stderr
     assert "Traceback" not in result.stderr
+
+
+def test_invalid_utf8_chezmoi_output_stops_with_recovery_step(tmp_path: Path):
+    script = tmp_path / "bad_chezmoi.py"
+    script.write_text("import sys\nsys.stdout.buffer.write(b'\\xff\\xfe')\n")
+    if os.name == "nt":
+        (tmp_path / "chezmoi.cmd").write_text(f'@"{sys.executable}" "{script}" %*\n')
+    else:
+        launcher = tmp_path / "chezmoi"
+        launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
+        launcher.chmod(0o755)
+    fake_tool(tmp_path, "uv")
+
+    result = rig("skills", "sync", env=dict(os.environ, PATH=str(tmp_path)))
+
+    assert result.returncode == 1
+    assert "chezmoi doctor" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_skills_resolves_working_tree_and_dest_dir_from_chezmoi_config(tmp_path: Path):
+    tools = tmp_path / "bin"
+    checkout = tmp_path / "checkout"
+    dest = tmp_path / "dest"
+    tools.mkdir()
+    (checkout / "agents").mkdir(parents=True)
+    dest.mkdir()
+    engine = checkout / "agents" / "skills.py"
+    engine.write_text("# stub engine\n")
+
+    chezmoi_script = tools / "fake_chezmoi.py"
+    chezmoi_script.write_text(
+        "import json, os, sys\n"
+        'if sys.argv[1:] != ["dump-config", "--format", "json"]:\n'
+        '    sys.exit(f"unexpected args: {sys.argv[1:]}")\n'
+        'print(json.dumps({"workingTree": os.environ["FAKE_TREE"], "destDir": os.environ["FAKE_DEST"]}))\n'
+    )
+    uv_log = tmp_path / "uv.json"
+    uv_script = tools / "fake_uv.py"
+    uv_script.write_text(
+        "import json, os, sys\n"
+        'with open(os.environ["FAKE_UV_LOG"], "w") as handle:\n'
+        "    json.dump(sys.argv[1:], handle)\n"
+    )
+    for name, script in (("chezmoi", chezmoi_script), ("uv", uv_script)):
+        if os.name == "nt":
+            (tools / f"{name}.cmd").write_text(f'@"{sys.executable}" "{script}" %*\n')
+        else:
+            launcher = tools / name
+            launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
+            launcher.chmod(0o755)
+
+    result = rig(
+        "skills",
+        "sync",
+        "--dry-run",
+        env=dict(
+            os.environ,
+            PATH=str(tools),
+            FAKE_TREE=str(checkout),
+            FAKE_DEST=str(dest),
+            FAKE_UV_LOG=str(uv_log),
+        ),
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(uv_log.read_text()) == [
+        "run",
+        "--script",
+        str(engine),
+        "sync",
+        "--home",
+        str(dest),
+        "--dry-run",
+    ]
 
 
 @needs_chezmoi_and_uv

@@ -112,7 +112,11 @@ def init(
             typer.echo(f"Rig is already set up from {repo}.")
             raise typer.Exit()
         code = chezmoi.run("init", repo)
-    except (chezmoi.DependencyError, bootstrap.SetupError) as error:
+    except (
+        chezmoi.DependencyError,
+        chezmoi.ChezmoiError,
+        bootstrap.SetupError,
+    ) as error:
         fail(error)
     if code == 0:
         typer.echo("Rig is set up. Run `rig diff` to preview, then `rig apply`.")

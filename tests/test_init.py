@@ -28,7 +28,18 @@ tree = os.environ["FAKE_WORKING_TREE"]
 if sys.argv[1] == "dump-config":
     if "FAKE_CONFIG_BROKEN" in os.environ:
         sys.exit("chezmoi: invalid config")
-    print(json.dumps({"sourceDir": tree, "workingTree": tree}))
+    if "FAKE_CONFIG_INCOMPLETE" in os.environ:
+        print(json.dumps({"workingTree": tree}))
+    else:
+        print(
+            json.dumps(
+                {
+                    "sourceDir": tree,
+                    "workingTree": tree,
+                    "destDir": os.environ["HOME"],
+                }
+            )
+        )
 elif sys.argv[1] == "git":
     if "FAKE_GIT_MISSING" in os.environ:
         sys.exit('exec: "git": executable file not found in $PATH')
@@ -258,6 +269,16 @@ def test_init_stops_when_chezmoi_config_is_unreadable(tmp_path: Path):
 
     assert result.returncode == 1
     assert "could not read chezmoi's configuration" in result.stderr
+    assert "chezmoi doctor" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_init_stops_when_chezmoi_config_is_incomplete(device: dict[str, str]):
+    result = rig("init", env=dict(device, FAKE_CONFIG_INCOMPLETE="1"))
+
+    assert result.returncode == 1
+    assert "could not read chezmoi's configuration" in result.stderr
+    assert "chezmoi doctor" in result.stderr
     assert "Traceback" not in result.stderr
 
 

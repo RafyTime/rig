@@ -1,8 +1,6 @@
 """Run the active checkout's skills engine, as the chezmoi after-hook does."""
 
-import json
 import os
-from pathlib import Path
 from typing import Annotated
 
 import typer
@@ -15,46 +13,34 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 
-# Same values the hook template reads, so both resolve the same engine and home.
-CHECKOUT_PATHS_TEMPLATE = (
-    '{{ dict "workingTree" .chezmoi.workingTree "destDir" .chezmoi.destDir | toJson }}'
-)
 SET_UP = "Set up Rig with `rig init` and try again."
 
 
 def run_engine(command: str, *flags: str) -> int:
     """Run `skills.py <command>` from chezmoi's working tree against its destination."""
     name = f"skills {command}"
-    executable = chezmoi.find(name, "chezmoi")
+    # Check chezmoi before uv so a bare device reports chezmoi first, and uv before running chezmoi.
+    chezmoi.find(name, "chezmoi")
     uv = chezmoi.find(name, "uv")
-    resolved = chezmoi.launch(
-        name,
-        "chezmoi",
-        [executable, "execute-template", CHECKOUT_PATHS_TEMPLATE],
-        capture=True,
-    )
-    if resolved.returncode != 0:
-        found = resolved.stderr.strip() or f"chezmoi exited {resolved.returncode}"
-        raise chezmoi.DependencyError(
-            f"rig {name} could not find the active Rig checkout ({found}). {SET_UP}"
-        )
-    try:
-        paths = json.loads(resolved.stdout)
-        tree, home = paths["workingTree"], paths["destDir"]
-    except (json.JSONDecodeError, KeyError, TypeError) as error:
-        raise chezmoi.DependencyError(
-            f"rig {name} could not read the active Rig checkout's paths from chezmoi "
-            f"({error!r}). Check that `chezmoi doctor` passes, then try again."
-        ) from error
-    engine = Path(tree, "agents", "skills.py")
+    checkout = chezmoi.inspect(name)
+    engine = checkout.working_tree / "agents" / "skills.py"
     if not engine.is_file():
-        raise chezmoi.DependencyError(
+        raise chezmoi.ChezmoiError(
             f"rig {name} could not find the active Rig checkout "
             f"(no skills engine at {engine}). {SET_UP}"
         )
     # The engine prints emoji; keep them intact when output is redirected on Windows.
     environment = dict(os.environ, PYTHONIOENCODING="utf-8")
-    argv = [uv, "run", "--script", str(engine), command, "--home", home, *flags]
+    argv = [
+        uv,
+        "run",
+        "--script",
+        str(engine),
+        command,
+        "--home",
+        str(checkout.dest_dir),
+        *flags,
+    ]
     return chezmoi.exit_code(name, "uv", argv, env=environment)
 
 
@@ -62,7 +48,7 @@ def delegate_to_engine(command: str, flags: list[str]) -> None:
     release.notify()
     try:
         code = run_engine(command, *flags)
-    except chezmoi.DependencyError as error:
+    except (chezmoi.DependencyError, chezmoi.ChezmoiError) as error:
         fail(error)
     raise typer.Exit(code)
 

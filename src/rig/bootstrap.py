@@ -1,7 +1,6 @@
 """Set up a device's chezmoi checkout of a Rig configuration repository."""
 
 import hashlib
-import json
 import os
 import platform
 import re
@@ -28,19 +27,11 @@ def is_configured(repo: str) -> bool:
 
     Raises SetupError if the existing checkout belongs to another repository.
     """
-    executable = chezmoi.find("init", "chezmoi")
-    config = chezmoi_output(executable, "dump-config", "--format", "json")
-    try:
-        tree = Path(json.loads(config)["workingTree"])
-    except (json.JSONDecodeError, KeyError, TypeError) as error:
-        raise chezmoi.DependencyError(
-            f"rig init could not read chezmoi's configuration ({error!r}). "
-            "Check that `chezmoi doctor` passes, then try again."
-        ) from error
+    tree = chezmoi.inspect("init").working_tree
     if not (tree / ".git").exists():
         return False
-    origin = chezmoi_output(
-        executable,
+    origin = chezmoi.output(
+        "init",
         "git",
         "--",
         "remote",
@@ -69,19 +60,6 @@ def canonical(repo: str) -> str:
     host = host.lower()
     # GitHub owner and repository names are case-insensitive; other paths may not be.
     return f"{host}/{path.lower() if host == 'github.com' else path}"
-
-
-def chezmoi_output(
-    executable: str,
-    *args: str,
-    recovery: str = "Check that `chezmoi doctor` passes, then try again.",
-) -> str:
-    """Capture what `chezmoi <args>` prints, raising SetupError if it fails."""
-    result = chezmoi.launch("init", "chezmoi", [executable, *args], capture=True)
-    if result.returncode != 0:
-        reason = result.stderr.strip() or f"exit status {result.returncode}"
-        raise SetupError(f"`chezmoi {' '.join(args)}` failed ({reason}). {recovery}")
-    return result.stdout
 
 
 def install_chezmoi() -> Path:
