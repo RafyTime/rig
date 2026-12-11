@@ -1,22 +1,37 @@
-"""Ownership and failure tests use temporary homes; no network or live skills."""
+"""Ownership, edge-case, and failure tests through the skills engine reconcile seam."""
 
 import importlib.util
-import io
+import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import patch
 
-SPEC = importlib.util.spec_from_file_location(
-    "rig_skills", Path(__file__).parents[1] / "agents/skills.py"
-)
+SCRIPT = Path(__file__).parents[1] / "agents" / "skills.py"
+SPEC = importlib.util.spec_from_file_location("rig_skills", SCRIPT)
 assert SPEC and SPEC.loader
 skills = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(skills)
+
+
+def make_symlink(link: Path, target: Path, *, target_is_directory: bool = True) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+    except OSError as error:
+        if getattr(error, "winerror", None) == 1314 and not os.environ.get("CI"):
+            raise unittest.SkipTest("Windows symlink privilege unavailable") from error
+        raise
+
+
+def make_junction(link: Path, target: Path) -> None:
+    if os.name != "nt":
+        raise unittest.SkipTest("Windows junctions only exist on Windows")
+    import _winapi
+
+    _winapi.CreateJunction(str(target), str(link))
 
 
 class SkillsTest(unittest.TestCase):
@@ -28,19 +43,23 @@ class SkillsTest(unittest.TestCase):
         self.repo = self.base / "repo"
         self.repo.mkdir()
         self.manifest = self.repo / "skills.json"
-        self.root = self.home / ".agents/skills"
-        self.state_file = self.home / ".local/state/rig/skills.json"
-        self.args = SimpleNamespace(
-            command="sync",
-            home=self.home,
-            manifest=self.manifest,
-            dry_run=False,
-            adopt_existing=False,
+        self.root = self.home / ".agents" / "skills"
+        self.claude_root = self.home / ".claude" / "skills"
+        self.state_file = self.home / ".local" / "state" / "rig" / "skills.json"
+        self.claude_state_file = (
+            self.home / ".local" / "state" / "rig" / "claude-skills.json"
         )
         self.set_manifest({"owner/pack": ["one"]})
 
-    def set_manifest(self, sources=None):
-        skills.save_json(
+    def write_json(self, path: Path, value: object) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+
+    def read_json(self, path: Path) -> dict:
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def set_manifest(self, sources: dict[str, list[str]] | None = None) -> None:
+        self.write_json(
             self.manifest,
             {
                 "version": 1,
@@ -51,94 +70,126 @@ class SkillsTest(unittest.TestCase):
             },
         )
 
-    def write_skill(self, path, content="original"):
+    def write_skill(self, path: Path, content: str = "original") -> Path:
         path.mkdir(parents=True, exist_ok=True)
-        (path / "SKILL.md").write_text(content)
+        (path / "SKILL.md").write_text(content, encoding="utf-8")
         return path
 
-    def fetch(self, names, source, stage):
-        root = stage / ".agents/skills"
+    def default_fetch(self, names: list[str], source: str, stage: Path) -> Path:
+        root = stage / ".agents" / "skills"
         for name in names:
             self.write_skill(root / name)
         return root
 
-    def run_sync(self, fetch=None, **changes):
-        for key, value in changes.items():
-            setattr(self.args, key, value)
-        output = io.StringIO()
-        with (
-            patch.object(skills, "REPO", self.repo),
-            patch.object(
-                skills, "download", side_effect=fetch or self.fetch
-            ) as download,
-            redirect_stdout(output),
-            redirect_stderr(output),
-        ):
-            result = skills.reconcile(self.args)
-        return result, output.getvalue(), download
+    def run_reconcile(
+        self,
+        command: str = "sync",
+        *,
+        fetch=None,
+        confirm=None,
+        dry_run: bool = False,
+        adopt_existing: bool = False,
+    ):
+        fetch_calls: list[tuple[list[str], str]] = []
+        confirm_calls: list[tuple] = []
+        fetch_impl = fetch or self.default_fetch
+        confirm_impl = confirm if confirm is not None else (lambda _removals: False)
+
+        def recording_fetch(names: list[str], source: str, stage: Path) -> Path:
+            fetch_calls.append((list(names), source))
+            return fetch_impl(names, source, stage)
+
+        def recording_confirm(removals) -> bool:
+            confirm_calls.append(tuple(removals))
+            return confirm_impl(removals)
+
+        report = skills.reconcile(
+            command,
+            manifest=self.manifest,
+            home=self.home,
+            repo=self.repo,
+            fetcher=recording_fetch,
+            confirm=recording_confirm,
+            dry_run=dry_run,
+            adopt_existing=adopt_existing,
+        )
+        return report, fetch_calls, confirm_calls
 
     def test_missing_installs_existing_sync_is_offline_and_deleted_skill_restores(self):
-        result, output, _ = self.run_sync()
-        self.assertEqual(result, 0)
+        report, fetch_calls, _ = self.run_reconcile()
+        self.assertEqual(report.exit_code, 0)
         self.assertEqual(
-            output,
-            "✅ Skills sync: 1 selected across .agents and .claude; 0 incomplete.\n",
+            skills.format_report(report),
+            ["✅ Skills sync: 1 selected across .agents and .claude; 0 incomplete."],
         )
-        result, _, download = self.run_sync()
-        self.assertEqual(result, 0)
-        download.assert_not_called()
-        import shutil
+        self.assertEqual(fetch_calls, [(["one"], "owner/pack")])
+
+        report, fetch_calls, _ = self.run_reconcile()
+        self.assertEqual(report.exit_code, 0)
+        self.assertEqual(fetch_calls, [])
 
         shutil.rmtree(self.root / "one")
-        result, _, download = self.run_sync()
-        self.assertEqual(result, 0)
-        download.assert_called_once()
+        report, fetch_calls, _ = self.run_reconcile()
+        self.assertEqual(report.exit_code, 0)
+        self.assertEqual(fetch_calls, [(["one"], "owner/pack")])
 
-    def test_claude_copies_preserve_existing_entries_and_track_owned_removal(self):
-        claude = self.home / ".claude/skills"
-        self.write_skill(claude / "other")
-        self.assertEqual(self.run_sync()[0], 0)
-        link = claude / "one"
-        self.assertTrue(link.is_dir())
-        self.assertFalse(link.is_symlink())
-        self.assertEqual(skills.digest(link), skills.digest(self.root / "one"))
+    def test_claude_copies_preserve_existing_entries_and_batch_removal(self):
+        self.write_skill(self.claude_root / "other")
+        self.assertEqual(self.run_reconcile()[0].exit_code, 0)
+        claude_copy = self.claude_root / "one"
+        self.assertTrue(claude_copy.is_dir())
+        self.assertFalse(claude_copy.is_symlink())
+        self.assertEqual(
+            (claude_copy / "SKILL.md").read_text(),
+            (self.root / "one" / "SKILL.md").read_text(),
+        )
+
         self.set_manifest()
-        with patch("sys.stdin.isatty", return_value=False):
-            self.assertEqual(self.run_sync()[0], 1)
-        self.assertTrue(link.is_dir())
-        self.assertFalse(link.is_symlink())
-        with (
-            patch("sys.stdin.isatty", return_value=True),
-            patch("builtins.input", return_value="y"),
-        ):
-            self.assertEqual(self.run_sync()[0], 0)
-        self.assertFalse(link.is_symlink())
-        self.assertTrue((claude / "other/SKILL.md").exists())
+        report, _, confirm_calls = self.run_reconcile(confirm=lambda _: False)
+        self.assertEqual(report.exit_code, 1)
+        self.assertEqual(len(confirm_calls), 1)
+        self.assertEqual(
+            {(item.destination, item.skill) for item in confirm_calls[0]},
+            {(".agents", "one"), (".claude", "one")},
+        )
+        self.assertTrue((self.root / "one").is_dir())
+        self.assertTrue(claude_copy.is_dir())
+
+        report, _, confirm_calls = self.run_reconcile(confirm=lambda _: True)
+        self.assertEqual(report.exit_code, 0)
+        self.assertEqual(len(confirm_calls), 1)
+        self.assertEqual(
+            {(item.destination, item.skill) for item in confirm_calls[0]},
+            {(".agents", "one"), (".claude", "one")},
+        )
+        self.assertFalse((self.root / "one").exists())
+        self.assertFalse(claude_copy.exists())
+        self.assertTrue((self.claude_root / "other" / "SKILL.md").exists())
 
     def test_claude_conflict_is_preserved_and_expected_link_migrates(self):
-        claude = self.home / ".claude/skills"
-        self.write_skill(claude / "one", "independent")
-        self.assertEqual(self.run_sync()[0], 1)
-        self.assertEqual((claude / "one/SKILL.md").read_text(), "independent")
-        import shutil
-
-        shutil.rmtree(claude / "one")
-        (claude / "one").symlink_to(self.root / "one", target_is_directory=True)
-        self.assertEqual(self.run_sync()[0], 0)
-        self.assertFalse((claude / "one").is_symlink())
+        self.write_skill(self.claude_root / "one", "independent")
+        self.assertEqual(self.run_reconcile()[0].exit_code, 1)
         self.assertEqual(
-            skills.digest(claude / "one"), skills.digest(self.root / "one")
+            (self.claude_root / "one" / "SKILL.md").read_text(), "independent"
         )
+
+        shutil.rmtree(self.claude_root / "one")
+        make_symlink(self.claude_root / "one", self.root / "one")
+        self.assertEqual(self.run_reconcile()[0].exit_code, 0)
+        self.assertFalse((self.claude_root / "one").is_symlink())
+        self.assertEqual(
+            (self.claude_root / "one" / "SKILL.md").read_text(),
+            (self.root / "one" / "SKILL.md").read_text(),
+        )
+
         self.set_manifest()
-        with (
-            patch("sys.stdin.isatty", return_value=True),
-            patch("builtins.input", return_value="y"),
-        ):
-            self.assertEqual(self.run_sync()[0], 0)
-        self.assertFalse((claude / "one").exists())
+        report, _, confirm_calls = self.run_reconcile(confirm=lambda _: True)
+        self.assertEqual(report.exit_code, 0)
+        self.assertEqual(len(confirm_calls), 1)
+        self.assertFalse((self.claude_root / "one").exists())
 
     def test_update_refreshes_selected_only_and_preserves_unlisted(self):
-        self.run_sync()
+        self.run_reconcile()
         self.write_skill(self.root / "unlisted")
 
         def newer(names, source, stage):
@@ -146,86 +197,86 @@ class SkillsTest(unittest.TestCase):
                 self.write_skill(stage / name, "newer")
             return stage
 
-        result, output, download = self.run_sync(newer, command="update")
-        self.assertEqual(result, 0)
-        self.assertEqual((self.root / "one/SKILL.md").read_text(), "newer")
-        self.assertEqual(
-            (self.home / ".claude/skills/one/SKILL.md").read_text(), "newer"
-        )
-        download.assert_called_once()
-        self.assertNotIn("unlisted", output)
-        self.assertTrue((self.root / "unlisted/SKILL.md").exists())
+        report, fetch_calls, _ = self.run_reconcile("update", fetch=newer)
+        self.assertEqual(report.exit_code, 0)
+        self.assertEqual((self.root / "one" / "SKILL.md").read_text(), "newer")
+        self.assertEqual((self.claude_root / "one" / "SKILL.md").read_text(), "newer")
+        self.assertEqual(len(fetch_calls), 1)
+        self.assertNotIn("unlisted", "\n".join(skills.format_report(report)))
+        self.assertTrue((self.root / "unlisted" / "SKILL.md").exists())
 
     def test_claude_local_edits_survive_shared_update(self):
-        self.run_sync()
-        target = self.home / ".claude/skills/one/SKILL.md"
-        target.write_text("my changes")
+        self.run_reconcile()
+        target = self.claude_root / "one" / "SKILL.md"
+        target.write_text("my changes", encoding="utf-8")
 
         def newer(names, source, stage):
             for name in names:
                 self.write_skill(stage / name, "newer")
             return stage
 
-        self.assertEqual(self.run_sync(newer, command="update")[0], 1)
+        report, _, _ = self.run_reconcile("update", fetch=newer)
+        self.assertEqual(report.exit_code, 1)
         self.assertEqual(target.read_text(), "my changes")
-        self.assertEqual((self.root / "one/SKILL.md").read_text(), "newer")
+        self.assertEqual((self.root / "one" / "SKILL.md").read_text(), "newer")
 
     def test_claude_migration_rolls_back_if_state_write_fails(self):
-        source = self.write_skill(self.root / "one")
-        target = self.home / ".claude/skills/one"
-        target.parent.mkdir(parents=True)
-        target.symlink_to(source, target_is_directory=True)
-        results, failures = [], []
-        with patch.object(skills, "save_json", side_effect=OSError("disk full")):
-            skills.reconcile_claude(
-                self.args,
-                {"one": {"source": "remote:owner/pack"}},
-                self.root,
-                results,
-                failures,
-            )
-        self.assertEqual(failures, ["one"])
-        self.assertTrue(target.is_symlink())
-        self.assertEqual(target.resolve(), source.resolve())
+        self.assertEqual(self.run_reconcile()[0].exit_code, 0)
+        shutil.rmtree(self.claude_root / "one")
+        self.claude_state_file.unlink()
+        make_symlink(self.claude_root / "one", self.root / "one")
+        # Blocking the atomic temp file forces save_json to fail with OSError.
+        self.claude_state_file.with_suffix(".tmp").mkdir(parents=True)
+
+        report, _, _ = self.run_reconcile()
+        self.assertEqual(report.failures, ("one",))
+        self.assertTrue((self.claude_root / "one").is_symlink())
+        self.assertEqual(
+            (self.claude_root / "one").resolve(), (self.root / "one").resolve()
+        )
 
     def test_downloads_once_per_source_with_only_requested_names(self):
         self.set_manifest({"owner/pack": ["one", "two"], "other/pack": ["three"]})
-        result, _, download = self.run_sync()
-        self.assertEqual(result, 0)
-        self.assertEqual(download.call_count, 2)
+        report, fetch_calls, _ = self.run_reconcile()
+        self.assertEqual(report.exit_code, 0)
         self.assertEqual(
-            download.call_args_list[0].args[:2], (["one", "two"], "owner/pack")
+            fetch_calls,
+            [(["one", "two"], "owner/pack"), (["three"], "other/pack")],
         )
-        self.assertEqual(download.call_args_list[1].args[:2], (["three"], "other/pack"))
+
         # Sync fetches only a newly added selection, not its installed siblings.
         self.set_manifest(
             {"owner/pack": ["one", "two", "four"], "other/pack": ["three"]}
         )
-        result, _, download = self.run_sync()
-        self.assertEqual(result, 0)
-        download.assert_called_once()
-        self.assertEqual(download.call_args.args[:2], (["four"], "owner/pack"))
+        report, fetch_calls, _ = self.run_reconcile()
+        self.assertEqual(report.exit_code, 0)
+        self.assertEqual(fetch_calls, [(["four"], "owner/pack")])
 
     def test_unchanged_download_does_not_replace_files_or_rewrite_state(self):
-        self.run_sync()
-        before = self.state_file.read_bytes()
-        with (
-            patch.object(skills, "publish") as publish,
-            patch.object(skills, "save_json") as save,
-        ):
-            result, output, _ = self.run_sync(command="update")
-        self.assertEqual(result, 0)
+        self.run_reconcile()
+        before_state = self.state_file.read_bytes()
+        before_mtime = (self.root / "one" / "SKILL.md").stat().st_mtime_ns
+        before_state_mtime = self.state_file.stat().st_mtime_ns
+
+        report, _, _ = self.run_reconcile("update")
+        self.assertEqual(report.exit_code, 0)
         self.assertEqual(
-            output,
-            "✅ Skills update: 1 selected across .agents and .claude; 0 incomplete.\n",
+            skills.format_report(report),
+            ["✅ Skills update: 1 selected across .agents and .claude; 0 incomplete."],
         )
-        publish.assert_not_called()
-        save.assert_not_called()
-        self.assertEqual(self.state_file.read_bytes(), before)
+        self.assertEqual(
+            [(o.destination, o.skill, o.action) for o in report.outcomes],
+            [(".agents", "one", "unchanged"), (".claude", "one", "ok")],
+        )
+        self.assertEqual(
+            (self.root / "one" / "SKILL.md").stat().st_mtime_ns, before_mtime
+        )
+        self.assertEqual(self.state_file.stat().st_mtime_ns, before_state_mtime)
+        self.assertEqual(self.state_file.read_bytes(), before_state)
 
     def test_failed_source_preserves_its_skills_and_other_sources_continue(self):
         self.set_manifest({"owner/pack": ["one", "two"], "other/pack": ["three"]})
-        self.run_sync()
+        self.run_reconcile()
 
         def failed_source(names, source, stage):
             if source == "owner/pack":
@@ -234,49 +285,34 @@ class SkillsTest(unittest.TestCase):
                 self.write_skill(stage / name, "updated")
             return stage
 
-        result, _, download = self.run_sync(failed_source, command="update")
-        self.assertEqual(result, 1)
-        self.assertEqual(download.call_count, 2)
-        self.assertEqual((self.root / "one/SKILL.md").read_text(), "original")
-        self.assertEqual((self.root / "two/SKILL.md").read_text(), "original")
-        self.assertEqual((self.root / "three/SKILL.md").read_text(), "updated")
+        report, fetch_calls, _ = self.run_reconcile("update", fetch=failed_source)
+        self.assertEqual(report.exit_code, 1)
+        self.assertEqual(len(fetch_calls), 2)
+        self.assertEqual((self.root / "one" / "SKILL.md").read_text(), "original")
+        self.assertEqual((self.root / "two" / "SKILL.md").read_text(), "original")
+        self.assertEqual((self.root / "three" / "SKILL.md").read_text(), "updated")
 
-    def test_results_and_failure_diagnostics_follow_all_downloads(self):
+    def test_failure_diagnostics_strip_ansi_and_follow_summary(self):
         self.set_manifest({"owner/pack": ["one"], "other/pack": ["two"]})
 
-        def noisy_fetch(names, source, stage):
-            print(f"CLI {source}")
+        def failing_fetch(names, source, stage):
             if source == "owner/pack":
                 raise subprocess.CalledProcessError(
                     1, "skills", output="\x1b[31mUpstream unavailable\x1b[0m\n"
                 )
-            return self.fetch(names, source, stage)
+            return self.default_fetch(names, source, stage)
 
-        result, output, _ = self.run_sync(noisy_fetch)
-        self.assertEqual(result, 1)
+        report, _, _ = self.run_reconcile(fetch=failing_fetch)
+        self.assertEqual(report.exit_code, 1)
+        output = "\n".join(skills.format_report(report))
         summary = output.index("⚠️ Skills sync:")
-        self.assertLess(output.index("CLI other/pack"), summary)
         self.assertGreater(output.index("ERROR remote:owner/pack"), summary)
         self.assertGreater(output.index("Upstream unavailable"), summary)
         self.assertNotIn("INSTALLED two", output)
         self.assertNotIn("\x1b[", output)
 
-    def test_download_captures_successful_cli_output(self):
-        cli = self.base / "fake_cli.py"
-        cli.write_text(
-            "import sys\nprint('CLI stdout')\nprint('CLI stderr', file=sys.stderr)\n"
-        )
-        with (
-            patch("shutil.which", return_value=sys.executable),
-            patch.object(skills, "SKILLS_CLI", str(cli)),
-            redirect_stdout(io.StringIO()) as output,
-            redirect_stderr(output),
-        ):
-            skills.download(["one"], "owner/pack", self.base)
-        self.assertEqual(output.getvalue(), "")
-
     def test_partial_failure_keeps_previous_install_and_installs_other_items(self):
-        self.run_sync()
+        self.run_reconcile()
         self.set_manifest({"owner/pack": ["one", "two"]})
 
         def unavailable(names, source, stage):
@@ -285,209 +321,430 @@ class SkillsTest(unittest.TestCase):
                     self.write_skill(stage / name)
             return stage
 
-        result, _, _ = self.run_sync(unavailable, command="update")
-        self.assertEqual(result, 1)
-        self.assertEqual((self.root / "one/SKILL.md").read_text(), "original")
-        self.assertTrue((self.root / "two/SKILL.md").is_file())
+        report, _, _ = self.run_reconcile("update", fetch=unavailable)
+        self.assertEqual(report.exit_code, 1)
+        self.assertEqual((self.root / "one" / "SKILL.md").read_text(), "original")
+        self.assertTrue((self.root / "two" / "SKILL.md").is_file())
 
     def test_local_edits_and_source_changes_are_preserved(self):
-        self.run_sync()
-        (self.root / "one/SKILL.md").write_text("my edits")
-        self.assertEqual(self.run_sync(command="update")[0], 1)
-        self.assertEqual((self.root / "one/SKILL.md").read_text(), "my edits")
+        self.run_reconcile()
+        (self.root / "one" / "SKILL.md").write_text("my edits", encoding="utf-8")
+        self.assertEqual(self.run_reconcile("update")[0].exit_code, 1)
+        self.assertEqual((self.root / "one" / "SKILL.md").read_text(), "my edits")
+
+        (self.root / "one" / "SKILL.md").write_text("original", encoding="utf-8")
         self.set_manifest({"someone/else": ["one"]})
-        self.assertIn("source changed", self.run_sync()[1])
+        report, _, _ = self.run_reconcile()
+        self.assertEqual(report.exit_code, 1)
+        self.assertIn("source changed", "\n".join(skills.format_report(report)))
 
     def test_custom_source_changes_refresh_but_local_edits_conflict(self):
-        custom = self.write_skill(self.repo / "custom/mine")
+        custom = self.write_skill(self.repo / "custom" / "mine")
         self.set_manifest({"./custom": ["mine"]})
-        self.assertEqual(self.run_sync()[0], 0)
-        (custom / "SKILL.md").write_text("edited in rig")
-        self.assertEqual(self.run_sync()[0], 0)
-        self.assertEqual((self.root / "mine/SKILL.md").read_text(), "edited in rig")
-        (self.root / "mine/SKILL.md").write_text("local edit")
-        self.assertEqual(self.run_sync()[0], 1)
+        self.assertEqual(self.run_reconcile()[0].exit_code, 0)
+        (custom / "SKILL.md").write_text("edited in rig", encoding="utf-8")
+        self.assertEqual(self.run_reconcile()[0].exit_code, 0)
+        self.assertEqual((self.root / "mine" / "SKILL.md").read_text(), "edited in rig")
+        (self.root / "mine" / "SKILL.md").write_text("local edit", encoding="utf-8")
+        self.assertEqual(self.run_reconcile()[0].exit_code, 1)
 
     def test_one_local_source_selects_multiple_skills(self):
-        self.write_skill(self.repo / "agents/skills/one")
-        self.write_skill(self.repo / "agents/skills/two")
+        self.write_skill(self.repo / "agents" / "skills" / "one")
+        self.write_skill(self.repo / "agents" / "skills" / "two")
         self.set_manifest({"./agents/skills": ["one", "two"]})
-        result, _, download = self.run_sync()
-        self.assertEqual(result, 0)
-        download.assert_not_called()
-        records = skills.read_json(self.state_file)["skills"]
+        report, fetch_calls, _ = self.run_reconcile()
+        self.assertEqual(report.exit_code, 0)
+        self.assertEqual(fetch_calls, [])
+        records = self.read_json(self.state_file)["skills"]
         self.assertEqual(records["one"]["source"], "local:agents/skills/one")
         self.assertEqual(records["two"]["source"], "local:agents/skills/two")
-        self.assertTrue((self.root / "one/SKILL.md").is_file())
-        self.assertTrue((self.root / "two/SKILL.md").is_file())
+        self.assertTrue((self.root / "one" / "SKILL.md").is_file())
+        self.assertTrue((self.root / "two" / "SKILL.md").is_file())
 
     def test_custom_update_preview_includes_claude_without_writing(self):
-        custom = self.write_skill(self.repo / "custom/mine")
+        custom = self.write_skill(self.repo / "custom" / "mine")
         self.set_manifest({"./custom": ["mine"]})
-        self.assertEqual(self.run_sync()[0], 0)
-        (custom / "SKILL.md").write_text("new custom contents")
-        result, output, download = self.run_sync(dry_run=True)
-        self.assertEqual(result, 0)
+        self.assertEqual(self.run_reconcile()[0].exit_code, 0)
+        (custom / "SKILL.md").write_text("new custom contents", encoding="utf-8")
+        report, fetch_calls, _ = self.run_reconcile(dry_run=True)
+        self.assertEqual(report.exit_code, 0)
+        output = "\n".join(skills.format_report(report))
         self.assertIn("📋 WOULD UPDATE mine", output)
         self.assertIn("📋 CLAUDE WOULD UPDATE mine", output)
-        download.assert_not_called()
-        self.assertEqual((self.root / "mine/SKILL.md").read_text(), "original")
+        self.assertEqual(fetch_calls, [])
+        self.assertEqual((self.root / "mine" / "SKILL.md").read_text(), "original")
         self.assertEqual(
-            (self.home / ".claude/skills/mine/SKILL.md").read_text(), "original"
+            (self.claude_root / "mine" / "SKILL.md").read_text(), "original"
         )
 
     def test_missing_shared_preview_reports_unmanaged_claude_conflict(self):
-        target = self.write_skill(self.home / ".claude/skills/one", "independent")
-        result, output, download = self.run_sync(dry_run=True)
-        self.assertEqual(result, 1)
+        target = self.write_skill(self.claude_root / "one", "independent")
+        report, fetch_calls, _ = self.run_reconcile(dry_run=True)
+        self.assertEqual(report.exit_code, 1)
+        output = "\n".join(skills.format_report(report))
         self.assertIn("❌ CLAUDE ERROR one: unmanaged installation", output)
         self.assertNotIn("CLAUDE WOULD INSTALL one", output)
-        download.assert_not_called()
+        self.assertEqual(fetch_calls, [])
         self.assertEqual((target / "SKILL.md").read_text(), "independent")
         self.assertFalse(self.root.exists())
 
     def test_owned_download_can_be_explicitly_forked_to_identical_custom_source(self):
-        self.run_sync()
-        custom = self.write_skill(self.repo / "custom/one")
+        self.run_reconcile()
+        custom = self.write_skill(self.repo / "custom" / "one")
         self.set_manifest({"./custom": ["one"]})
-        self.assertEqual(self.run_sync()[0], 1)
+        self.assertEqual(self.run_reconcile()[0].exit_code, 1)
         before = self.state_file.read_bytes()
-        self.assertEqual(self.run_sync(adopt_existing=True, dry_run=True)[0], 0)
-        self.assertEqual(self.state_file.read_bytes(), before)
-        (custom / "SKILL.md").write_text("different source contents")
-        self.assertEqual(self.run_sync(dry_run=False)[0], 1)
-        self.assertEqual((self.root / "one/SKILL.md").read_text(), "original")
-        (custom / "SKILL.md").write_text("original")
-        self.assertEqual(self.run_sync()[0], 0)
         self.assertEqual(
-            skills.read_json(self.state_file)["skills"]["one"]["source"],
+            self.run_reconcile(adopt_existing=True, dry_run=True)[0].exit_code, 0
+        )
+        self.assertEqual(self.state_file.read_bytes(), before)
+        (custom / "SKILL.md").write_text("different source contents", encoding="utf-8")
+        self.assertEqual(self.run_reconcile(adopt_existing=True)[0].exit_code, 1)
+        self.assertEqual((self.root / "one" / "SKILL.md").read_text(), "original")
+        (custom / "SKILL.md").write_text("original", encoding="utf-8")
+        self.assertEqual(self.run_reconcile(adopt_existing=True)[0].exit_code, 0)
+        self.assertEqual(
+            self.read_json(self.state_file)["skills"]["one"]["source"],
             "local:custom/one",
         )
-        (custom / "SKILL.md").write_text("my custom version")
-        self.assertEqual(self.run_sync(adopt_existing=False)[0], 0)
-        self.assertEqual((self.root / "one/SKILL.md").read_text(), "my custom version")
+        (custom / "SKILL.md").write_text("my custom version", encoding="utf-8")
+        self.assertEqual(self.run_reconcile()[0].exit_code, 0)
+        self.assertEqual(
+            (self.root / "one" / "SKILL.md").read_text(), "my custom version"
+        )
 
     def test_removal_requires_confirmation_and_preserves_modified_copies(self):
-        self.run_sync()
+        self.run_reconcile()
         self.set_manifest()
-        with patch("sys.stdin.isatty", return_value=False):
-            self.assertEqual(self.run_sync()[0], 1)
+        report, _, confirm_calls = self.run_reconcile(confirm=lambda _: False)
+        self.assertEqual(report.exit_code, 1)
+        self.assertEqual(len(confirm_calls), 1)
         self.assertTrue((self.root / "one").exists())
-        with (
-            patch("sys.stdin.isatty", return_value=True),
-            patch("builtins.input", return_value="y"),
-        ):
-            self.assertEqual(self.run_sync()[0], 0)
-        self.assertFalse((self.root / "one").exists())
+        self.assertTrue((self.claude_root / "one").exists())
 
-    def test_removing_modified_copy_does_not_prompt(self):
-        self.run_sync()
-        (self.root / "one/SKILL.md").write_text("modified")
+        report, _, confirm_calls = self.run_reconcile(confirm=lambda _: True)
+        self.assertEqual(report.exit_code, 0)
+        self.assertEqual(len(confirm_calls), 1)
+        self.assertFalse((self.root / "one").exists())
+        self.assertFalse((self.claude_root / "one").exists())
+
+    def test_removing_modified_copies_does_not_prompt(self):
+        self.run_reconcile()
+        (self.root / "one" / "SKILL.md").write_text("modified", encoding="utf-8")
+        (self.claude_root / "one" / "SKILL.md").write_text("modified", encoding="utf-8")
         self.set_manifest()
-        with patch("builtins.input") as prompt:
-            self.assertEqual(self.run_sync()[0], 1)
-            prompt.assert_not_called()
+        report, _, confirm_calls = self.run_reconcile(confirm=lambda _: True)
+        self.assertEqual(report.exit_code, 1)
+        self.assertEqual(confirm_calls, [])
+        self.assertEqual((self.root / "one" / "SKILL.md").read_text(), "modified")
+        self.assertEqual(
+            (self.claude_root / "one" / "SKILL.md").read_text(), "modified"
+        )
 
     def test_adoption_requires_explicit_trust_and_matching_source(self):
         self.write_skill(self.root / "one")
-        skills.save_json(
-            self.home / ".agents/.skill-lock.json",
+        self.write_json(
+            self.home / ".agents" / ".skill-lock.json",
             {"skills": {"one": {"source": "owner/pack"}}},
         )
-        self.assertEqual(self.run_sync()[0], 1)
-        self.assertEqual(self.run_sync(adopt_existing=True)[0], 0)
-        self.assertIn("one", skills.read_json(self.state_file)["skills"])
+        self.assertEqual(self.run_reconcile()[0].exit_code, 1)
+        self.assertEqual(self.run_reconcile(adopt_existing=True)[0].exit_code, 0)
+        self.assertIn("one", self.read_json(self.state_file)["skills"])
 
     def test_unmanaged_collision_without_metadata_is_preserved(self):
         self.write_skill(self.root / "one", "unknown origin")
-        self.assertEqual(self.run_sync(adopt_existing=True)[0], 1)
-        self.assertEqual((self.root / "one/SKILL.md").read_text(), "unknown origin")
+        self.assertEqual(self.run_reconcile(adopt_existing=True)[0].exit_code, 1)
+        self.assertEqual((self.root / "one" / "SKILL.md").read_text(), "unknown origin")
 
     def test_dry_run_does_not_download_create_state_or_remove(self):
-        result, output, download = self.run_sync(dry_run=True)
-        self.assertEqual(result, 0)
+        report, fetch_calls, confirm_calls = self.run_reconcile(dry_run=True)
+        self.assertEqual(report.exit_code, 0)
+        output = "\n".join(skills.format_report(report))
         self.assertIn("📋 Skills sync plan:", output)
         self.assertIn("📋 WOULD INSTALL one", output)
         self.assertIn("📋 CLAUDE WOULD INSTALL one", output)
-        download.assert_not_called()
+        self.assertEqual(fetch_calls, [])
+        self.assertEqual(confirm_calls, [])
         self.assertFalse(self.home.exists())
 
     def test_duplicate_names_and_escaping_custom_paths_rejected(self):
+        self.set_manifest({"a/b": ["one"], "c/d": ["ONE"]})
         with self.assertRaises(ValueError):
-            skills.selections(
-                {
-                    "version": 1,
-                    "sources": [
-                        {"source": "a/b", "skills": ["one"]},
-                        {"source": "c/d", "skills": ["ONE"]},
-                    ],
-                },
-                self.repo,
-            )
+            self.run_reconcile()
+
+        self.set_manifest({"./../escape": ["one"]})
         with self.assertRaises(ValueError):
-            skills.selections(
-                {
-                    "version": 1,
-                    "sources": [{"source": "./../escape", "skills": ["one"]}],
-                },
-                self.repo,
-            )
+            self.run_reconcile()
 
     def test_state_version_must_be_integer_one(self):
         for version in (True, 1.0):
-            skills.save_json(self.state_file, {"version": version, "skills": {}})
+            self.write_json(self.state_file, {"version": version, "skills": {}})
             with self.assertRaisesRegex(ValueError, "invalid local state"):
-                self.run_sync()
+                self.run_reconcile()
 
-    def test_publish_rolls_back_when_state_write_fails(self):
-        self.run_sync()
-        before = skills.read_json(self.state_file)
-        candidate = self.write_skill(self.base / "incoming", "replacement")
-        with (
-            patch.object(skills, "save_json", side_effect=OSError("disk full")),
-            self.assertRaises(OSError),
-        ):
-            skills.publish(
-                candidate,
-                self.root / "one",
-                before,
-                {"source": "remote:owner/pack", "digest": skills.digest(candidate)},
-                self.state_file,
-            )
-        self.assertEqual((self.root / "one/SKILL.md").read_text(), "original")
-        self.assertEqual(before, skills.read_json(self.state_file))
+    def test_update_rolls_back_when_state_write_fails(self):
+        self.run_reconcile()
+        before = self.read_json(self.state_file)
+        self.state_file.with_suffix(".tmp").mkdir(parents=True)
 
-    def test_cli_zero_exit_without_requested_skill_is_rejected(self):
-        with patch("shutil.which", return_value="bunx"), patch("subprocess.run"):
-            result, _, _ = self.run_sync(fetch=skills.download)
-        self.assertEqual(result, 1)
+        def replacement(names, source, stage):
+            for name in names:
+                self.write_skill(stage / name, "replacement")
+            return stage
+
+        report, _, _ = self.run_reconcile("update", fetch=replacement)
+        self.assertEqual(report.exit_code, 1)
+        self.assertEqual((self.root / "one" / "SKILL.md").read_text(), "original")
+        self.assertEqual(before, self.read_json(self.state_file))
+
+    def test_fetcher_omitting_requested_skill_is_rejected(self):
+        def empty_fetch(names, source, stage):
+            return stage / ".agents" / "skills"
+
+        report, _, _ = self.run_reconcile(fetch=empty_fetch)
+        self.assertEqual(report.exit_code, 1)
         self.assertFalse((self.root / "one").exists())
 
     def test_edit_during_download_is_preserved(self):
-        self.run_sync()
+        self.run_reconcile()
 
         def concurrent_edit(names, source, stage):
             for name in names:
-                (self.root / name / "SKILL.md").write_text("edited during fetch")
+                (self.root / name / "SKILL.md").write_text(
+                    "edited during fetch", encoding="utf-8"
+                )
                 self.write_skill(stage / name, "downloaded")
             return stage
 
-        result, output, _ = self.run_sync(concurrent_edit, command="update")
-        self.assertEqual(result, 1)
-        self.assertIn("changed during download", output)
-        self.assertEqual(
-            (self.root / "one/SKILL.md").read_text(), "edited during fetch"
+        report, _, _ = self.run_reconcile("update", fetch=concurrent_edit)
+        self.assertEqual(report.exit_code, 1)
+        self.assertIn(
+            "changed during download", "\n".join(skills.format_report(report))
         )
+        self.assertEqual(
+            (self.root / "one" / "SKILL.md").read_text(), "edited during fetch"
+        )
+
+    def test_batched_removal_covers_multiple_skills_across_both_destinations(self):
+        self.set_manifest({"owner/pack": ["one", "two"]})
+        self.assertEqual(self.run_reconcile()[0].exit_code, 0)
+        self.set_manifest()
+
+        dry_report, _, dry_confirms = self.run_reconcile(
+            dry_run=True, confirm=lambda _: True
+        )
+        self.assertEqual(dry_report.exit_code, 0)
+        self.assertEqual(dry_confirms, [])
+        self.assertEqual(
+            [
+                (o.destination, o.skill)
+                for o in dry_report.outcomes
+                if o.action == "remove_pending"
+            ],
+            [
+                (".agents", "one"),
+                (".agents", "two"),
+                (".claude", "one"),
+                (".claude", "two"),
+            ],
+        )
+
+        report, _, confirm_calls = self.run_reconcile(confirm=lambda _: True)
+        self.assertEqual(report.exit_code, 0)
+        self.assertEqual(len(confirm_calls), 1)
+        self.assertEqual(
+            [(item.destination, item.skill) for item in confirm_calls[0]],
+            [
+                (".agents", "one"),
+                (".agents", "two"),
+                (".claude", "one"),
+                (".claude", "two"),
+            ],
+        )
+        for name in ("one", "two"):
+            self.assertFalse((self.root / name).exists())
+            self.assertFalse((self.claude_root / name).exists())
+
+    def test_removal_rechecks_digest_after_confirmation(self):
+        self.run_reconcile()
+        self.set_manifest()
+
+        def edit_during_prompt(_removals):
+            (self.root / "one" / "SKILL.md").write_text(
+                "edited during prompt", encoding="utf-8"
+            )
+            return True
+
+        report, _, confirm_calls = self.run_reconcile(confirm=edit_during_prompt)
+        self.assertEqual(len(confirm_calls), 1)
+        self.assertEqual(report.exit_code, 1)
+        self.assertEqual(
+            (self.root / "one" / "SKILL.md").read_text(), "edited during prompt"
+        )
+        self.assertIn(
+            "changed during confirmation", "\n".join(skills.format_report(report))
+        )
+
+    def test_partial_modification_excludes_modified_destination_from_removal_batch(
+        self,
+    ):
+        self.run_reconcile()
+        (self.root / "one" / "SKILL.md").write_text("local edit", encoding="utf-8")
+        self.set_manifest()
+
+        report, _, confirm_calls = self.run_reconcile(confirm=lambda _: True)
+        self.assertEqual(report.exit_code, 1)
+        self.assertEqual(len(confirm_calls), 1)
+        self.assertEqual(
+            [(item.destination, item.skill) for item in confirm_calls[0]],
+            [(".claude", "one")],
+        )
+        self.assertEqual((self.root / "one" / "SKILL.md").read_text(), "local edit")
+        self.assertFalse((self.claude_root / "one").exists())
+
+    def test_broken_symlink_at_skills_root_rejected_for_both_destinations(self):
+        for root in (self.root, self.claude_root):
+            with self.subTest(root=root):
+                if self.home.exists():
+                    shutil.rmtree(self.home)
+                root.parent.mkdir(parents=True, exist_ok=True)
+                make_symlink(root, self.base / "missing-target")
+                with self.assertRaisesRegex(ValueError, "linked .* skills root"):
+                    self.run_reconcile()
+
+    def test_broken_windows_junction_at_skills_root_rejected_for_both_destinations(
+        self,
+    ):
+        for root in (self.root, self.claude_root):
+            with self.subTest(root=root):
+                if self.home.exists():
+                    shutil.rmtree(self.home)
+                target = self.base / f"gone-{root.parent.name}"
+                target.mkdir()
+                root.parent.mkdir(parents=True, exist_ok=True)
+                make_junction(root, target)
+                target.rmdir()
+                with self.assertRaisesRegex(ValueError, "linked .* skills root"):
+                    self.run_reconcile()
+
+    def test_broken_windows_junction_on_skill_detected_identically_in_both_destinations(
+        self,
+    ):
+        for dest_name, root in (
+            (".agents", self.root),
+            (".claude", self.claude_root),
+        ):
+            with self.subTest(destination=dest_name):
+                if self.home.exists():
+                    shutil.rmtree(self.home)
+                root.mkdir(parents=True, exist_ok=True)
+                target = self.base / f"gone-skill-{dest_name.lstrip('.')}"
+                target.mkdir()
+                skill_link = root / "one"
+                make_junction(skill_link, target)
+                target.rmdir()
+
+                report, _, _ = self.run_reconcile()
+                self.assertEqual(report.exit_code, 1)
+                self.assertIn("one", report.failures)
+                self.assertTrue(skill_link.is_junction())
+                matching_errors = [
+                    o
+                    for o in report.outcomes
+                    if o.destination == dest_name
+                    and o.skill == "one"
+                    and o.action == "error"
+                    and o.detail is not None
+                    and "not an ordinary skill directory" in o.detail
+                ]
+                self.assertEqual(len(matching_errors), 1)
+
+    def test_broken_windows_junction_on_removed_skill_is_reported_not_pruned(self):
+        self.assertEqual(self.run_reconcile()[0].exit_code, 0)
+        for dest_name, root in (
+            (".agents", self.root),
+            (".claude", self.claude_root),
+        ):
+            shutil.rmtree(root / "one")
+            target = self.base / f"gone-removed-{dest_name.lstrip('.')}"
+            target.mkdir()
+            make_junction(root / "one", target)
+            target.rmdir()
+
+        self.set_manifest()
+        report, _, confirm_calls = self.run_reconcile(confirm=lambda _: True)
+        self.assertEqual(report.exit_code, 1)
+        self.assertEqual(confirm_calls, [])
+        self.assertTrue((self.root / "one").is_junction())
+        self.assertTrue((self.claude_root / "one").is_junction())
+        error_dests = {
+            o.destination
+            for o in report.outcomes
+            if o.skill == "one"
+            and o.action == "error"
+            and o.detail is not None
+            and "not an ordinary skill directory" in o.detail
+        }
+        self.assertEqual(error_dests, {".agents", ".claude"})
+
+    def run_cli(
+        self, *extra_args: str, input_text: str | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                *extra_args,
+                "--manifest",
+                str(self.manifest),
+                "--home",
+                str(self.home),
+            ],
+            input=input_text,
+            env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+
+    def test_root_replaced_with_junction_during_confirmation_is_preserved(self):
+        self.assertEqual(self.run_reconcile()[0].exit_code, 0)
+        outside = self.base / "outside-skills"
+        self.write_skill(outside / "one", "original")
+        self.set_manifest()
+
+        def swap_root_during_prompt(_removals):
+            shutil.rmtree(self.root)
+            make_junction(self.root, outside)
+            return True
+
+        report, _, confirm_calls = self.run_reconcile(confirm=swap_root_during_prompt)
+        self.assertEqual(len(confirm_calls), 1)
+        self.assertEqual(report.exit_code, 1)
+        self.assertTrue((outside / "one" / "SKILL.md").is_file())
+        self.assertIn(
+            "changed during confirmation", "\n".join(skills.format_report(report))
+        )
+
+    def test_unattended_cli_run_preserves_pending_removals_and_exits_nonzero(self):
+        self.assertEqual(self.run_reconcile()[0].exit_code, 0)
+        self.set_manifest()
+        result = self.run_cli("sync", input_text="")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("REMOVE pending: one", result.stdout)
+        self.assertIn("CLAUDE REMOVE pending: one", result.stdout)
+        self.assertTrue((self.root / "one").is_dir())
+        self.assertTrue((self.claude_root / "one").is_dir())
 
     def test_concurrent_writer_lock_is_preserved(self):
         lock = self.state_file.with_suffix(".lock")
         lock.parent.mkdir(parents=True)
-        lock.write_text("another process")
-        with (
-            patch("sys.argv", ["skills.py", "sync", "--home", str(self.home)]),
-            redirect_stderr(io.StringIO()),
-        ):
-            self.assertEqual(skills.main(), 1)
+        lock.write_text("another process", encoding="utf-8")
+        result = self.run_cli("sync")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("stale lock", result.stderr)
         self.assertEqual(lock.read_text(), "another process")
         self.assertFalse(self.root.exists())
 

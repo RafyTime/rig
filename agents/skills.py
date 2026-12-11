@@ -13,11 +13,30 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypedDict
 
 REPO = Path(__file__).resolve().parent.parent
 SKILLS_CLI = "skills@latest"
+
+Command = Literal["sync", "update"]
+Action = Literal[
+    "ok",
+    "unchanged",
+    "installed",
+    "updated",
+    "adopted",
+    "migrated",
+    "removed",
+    "would_install",
+    "would_update",
+    "would_adopt",
+    "would_migrate",
+    "remove_pending",
+    "error",
+]
 
 
 class Ownership(TypedDict):
@@ -33,6 +52,104 @@ class OwnershipState(TypedDict):
 class LinkState(TypedDict):
     version: Literal[1]
     links: list[str]
+
+
+class Selection(TypedDict):
+    source: str
+    local: Path | None
+
+
+@dataclass(frozen=True)
+class SkillOutcome:
+    destination: str
+    skill: str
+    action: Action
+    detail: str | None = None
+    diagnostics: str | None = None
+
+
+@dataclass(frozen=True)
+class PendingRemoval:
+    destination: str
+    skill: str
+    target: Path
+
+
+@dataclass(frozen=True)
+class ReconcileReport:
+    command: Command
+    dry_run: bool
+    selected: tuple[str, ...]
+    outcomes: tuple[SkillOutcome, ...]
+    failures: tuple[str, ...]
+
+    @property
+    def exit_code(self) -> int:
+        return int(bool(self.failures))
+
+
+@dataclass(frozen=True)
+class Destination:
+    name: str
+    root: Path
+    state_file: Path
+    state_label: str
+    candidate_root: Path | None = None
+    legacy_lock_file: Path | None = None
+    legacy_links_file: Path | None = None
+    migrate_links: bool = False
+    require_shared_success: bool = False
+
+
+@dataclass(frozen=True)
+class ActionPair:
+    planned: Action
+    completed: Action
+
+
+@dataclass(frozen=True)
+class _RemovalPlan:
+    item: PendingRemoval
+    destination: Destination
+    state: OwnershipState
+    expected_digest: str | None
+    expected_link: Path | None
+
+
+@dataclass(frozen=True)
+class _PendingFetch:
+    name: str
+    installed_digest: str | None
+
+
+@dataclass
+class _RunContext:
+    outcomes: list[SkillOutcome]
+    failures: list[str]
+    pending_removals: list[_RemovalPlan]
+
+    def record_error(self, destination: str, label: str, error: Exception) -> None:
+        reason, diagnostics = format_error(error)
+        self.outcomes.append(
+            SkillOutcome(
+                destination,
+                label,
+                "error",
+                detail=reason,
+                diagnostics=diagnostics,
+            )
+        )
+
+
+@dataclass(frozen=True)
+class _DestinationState:
+    destination: Destination
+    state: OwnershipState
+    legacy_links: LinkState | None
+
+
+Fetcher = Callable[[list[str], str, Path], Path]
+Confirm = Callable[[Sequence[PendingRemoval]], bool]
 
 
 def valid_name(name):
@@ -74,8 +191,16 @@ def save_json(path, value):
     temporary.replace(path)
 
 
-def linked(path):
+def linked(path: Path) -> bool:
     return path.is_symlink() or path.is_junction()
+
+
+def exists_or_linked(path: Path) -> bool:
+    return path.exists() or linked(path)
+
+
+def matches_link(link: Path, source: Path) -> bool:
+    return link.is_symlink() and link.resolve() == source.resolve()
 
 
 def digest(path):
@@ -187,12 +312,8 @@ def publish(
         incoming, backup = work / "new", work / "old"
         shutil.copytree(candidate, incoming)
         old_record = state["skills"].get(target.name)
-        had_target = target.exists() or linked(target)
-        migrating = (
-            expected_link is not None
-            and target.is_symlink()
-            and target.resolve() == expected_link.resolve()
-        )
+        had_target = exists_or_linked(target)
+        migrating = expected_link is not None and matches_link(target, expected_link)
         if (linked(target) and not migrating) or (
             had_target
             and not migrating
@@ -219,359 +340,477 @@ def publish(
             backup.unlink()
 
 
-def reconcile_claude(args, selected, root, results, failures):
-    destination = args.home / ".claude" / "skills"
-    state_dir = args.home / ".local" / "state" / "rig"
-    state_file = state_dir / "claude-skills.json"
-    state = load_ownership(state_file, "Claude skill state")
-    records = state["skills"]
-    link_file = state_dir / "claude-links.json"
-    legacy: LinkState = read_json(link_file) or {"version": 1, "links": []}
+def load_legacy_links(path: Path) -> LinkState:
+    legacy: LinkState = read_json(path) or {"version": 1, "links": []}
     if (
         not version_1(legacy.get("version"))
         or not isinstance(legacy.get("links"), list)
         or any(not valid_name(name) for name in legacy["links"])
     ):
-        raise ValueError(f"invalid Claude link state: {link_file}")
+        raise ValueError(f"invalid Claude link state: {path}")
+    return legacy
 
-    def matches(link, source):
-        return link.is_symlink() and link.resolve() == source.resolve()
 
-    if linked(destination) or (
-        destination.exists() and any(destination.glob(".rig-*"))
-    ):
+def format_error(error: Exception) -> tuple[str, str | None]:
+    if isinstance(error, subprocess.CalledProcessError):
+        reason = f"skills CLI exited with status {error.returncode}"
+    elif isinstance(error, subprocess.TimeoutExpired):
+        reason = f"skills CLI timed out after {error.timeout} seconds"
+    else:
+        reason = str(error)
+    details = getattr(error, "stdout", None)
+    if isinstance(details, bytes):
+        details = details.decode("utf-8", errors="replace")
+    diagnostics = None
+    if isinstance(details, str) and details.strip():
+        # Strip terminal cursor/color sequences from captured CLI diagnostics.
+        diagnostics = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", details).strip()
+    return reason, diagnostics
+
+
+def confirm_removals(removals: Sequence[PendingRemoval]) -> bool:
+    if not sys.stdin.isatty():
+        return False
+    by_skill: dict[str, list[str]] = {}
+    for item in removals:
+        by_skill.setdefault(item.skill, []).append(item.destination)
+    summary = ", ".join(
+        f"{name} ({', '.join(dests)})" for name, dests in sorted(by_skill.items())
+    )
+    print(f"\n⚠️ Remove managed skills: {summary}", flush=True)
+    try:
+        return input("⚠️ Remove these managed skills? [y/N] ").strip().lower() == "y"
+    except EOFError:
+        return False
+
+
+def planned_actions(*, migrating: bool, installed_digest: str | None) -> ActionPair:
+    if migrating:
+        return ActionPair("would_migrate", "migrated")
+    if installed_digest is None:
+        return ActionPair("would_install", "installed")
+    return ActionPair("would_update", "updated")
+
+
+def _check_safe_root(dest: Destination) -> None:
+    if linked(dest.root) or (dest.root.exists() and any(dest.root.glob(".rig-*"))):
         raise ValueError(
-            f"linked Claude skills root or interrupted operation; inspect {destination}"
+            f"linked {dest.name} skills root or interrupted operation in {dest.root}; "
+            "inspect before retrying"
         )
-    for name in sorted(selected):
-        source, target = root / name, destination / name
-        try:
-            migrating = matches(target, source)
-            previous = records.get(name)
-            current = (
-                None
-                if migrating or not target.exists() and not linked(target)
-                else digest(target)
-            )
-            if previous and current is not None and current != previous["digest"]:
-                raise ValueError("local edits detected; preserved")
-            if name in failures:
-                raise ValueError("shared skill reconciliation failed")
-            if current is not None and not previous and not args.adopt_existing:
-                raise ValueError(
-                    "unmanaged installation; matching content and --adopt-existing required"
-                )
-            if (
-                previous
-                and previous["source"] != selected[name]["source"]
-                and not args.adopt_existing
-            ):
-                raise ValueError("source changed; resolve ownership before replacing")
-            candidate = selected[name].get("local") if args.dry_run else None
-            candidate = candidate if candidate is not None else source
-            if args.dry_run and not (candidate / "SKILL.md").is_file():
-                action = (
-                    "MIGRATE"
-                    if migrating
-                    else "INSTALL"
-                    if current is None
-                    else "UPDATE"
-                    if previous
-                    else "ADOPT"
-                )
-                condition = (
-                    "if downloaded contents match"
-                    if action == "ADOPT"
-                    else "if shared install succeeds"
-                )
-                results.append(f"CLAUDE WOULD {action} {name} ({condition})")
-                continue
-            wanted = digest(candidate)
-            record: Ownership = {"source": selected[name]["source"], "digest": wanted}
-            if (
-                previous
-                and previous["source"] != record["source"]
-                and not (args.adopt_existing and current == wanted)
-            ):
-                raise ValueError("source changed; resolve ownership before replacing")
-            if current is not None and not previous:
-                if not (args.adopt_existing and current == wanted):
-                    raise ValueError(
-                        "unmanaged installation; matching content and --adopt-existing required"
-                    )
-                if not args.dry_run:
-                    records[name] = record
-                    save_json(state_file, state)
-                results.append(
-                    f"CLAUDE {'WOULD ADOPT' if args.dry_run else 'ADOPTED'} {name}"
-                )
-                continue
-            if current == wanted and previous:
-                if previous != record and not args.dry_run:
-                    records[name] = record
-                    save_json(state_file, state)
-                results.append(f"CLAUDE OK {name}")
-                continue
-            action = (
-                "MIGRATE" if migrating else "INSTALL" if current is None else "UPDATE"
-            )
-            if args.dry_run:
-                results.append(f"CLAUDE WOULD {action} {name}")
-                continue
-            destination.mkdir(parents=True, exist_ok=True)
-            publish(
-                source,
-                target,
-                state,
-                record,
-                state_file,
-                expected_link=source if migrating else None,
-            )
-            completed = {
-                "MIGRATE": "MIGRATED",
-                "INSTALL": "INSTALLED",
-                "UPDATE": "UPDATED",
-            }
-            results.append(f"CLAUDE {completed[action]} {name}")
-        except (OSError, ValueError) as error:
-            failures.append(name)
-            results.append(f"CLAUDE ERROR {name}: {error}")
-
-    for name in sorted((set(records) | set(legacy["links"])) - set(selected)):
-        target = destination / name
-        try:
-            if not target.exists() and not linked(target):
-                if not args.dry_run:
-                    records.pop(name, None)
-                    save_json(state_file, state)
-                continue
-            old_link = name in legacy["links"] and matches(target, root / name)
-            if not old_link and (
-                name not in records or digest(target) != records[name]["digest"]
-            ):
-                raise ValueError("local changes detected; removal preserved")
-            confirmed = (
-                not args.dry_run
-                and sys.stdin.isatty()
-                and input(f"⚠️ Remove managed Claude skill {name}? [y/N] ")
-                .strip()
-                .lower()
-                == "y"
-            )
-            if not confirmed:
-                results.append(f"CLAUDE REMOVE pending: {name}")
-                if not args.dry_run:
-                    failures.append(name)
-                continue
-            if old_link:
-                if not matches(target, root / name):
-                    raise ValueError("changed during confirmation; preserved")
-                target.unlink()
-            else:
-                if digest(target) != records[name]["digest"]:
-                    raise ValueError("changed during confirmation; preserved")
-                shutil.rmtree(target)
-            records.pop(name, None)
-            save_json(state_file, state)
-            results.append(f"CLAUDE REMOVED {name}")
-        except (OSError, ValueError) as error:
-            failures.append(name)
-            results.append(f"CLAUDE ERROR {name}: {error}")
-    if not args.dry_run and link_file.exists():
-        # Retain ownership only for old links still awaiting migration or removal.
-        legacy["links"] = [
-            name
-            for name in legacy["links"]
-            if name not in records and (destination / name).is_symlink()
-        ]
-        save_json(link_file, legacy)
 
 
-def reconcile(args):
-    selected = selections(read_json(args.manifest), REPO)
-    root = args.home / ".agents" / "skills"
-    state_file = args.home / ".local" / "state" / "rig" / "skills.json"
-    state = load_ownership(state_file, "local state")
+def _resolve_candidate(
+    dest: Destination, name: str, local: Path | None, *, dry_run: bool
+) -> Path | None:
+    if dest.candidate_root is not None:
+        if dry_run and local is not None:
+            return local
+        return dest.candidate_root / name
+    return local
+
+
+def reconcile_destination(
+    dest: Destination,
+    *,
+    command: Command,
+    selected: dict[str, Selection],
+    fetcher: Fetcher,
+    dry_run: bool,
+    adopt_existing: bool,
+    upstream_failures: set[str],
+    ctx: _RunContext,
+) -> _DestinationState:
+    state = load_ownership(dest.state_file, dest.state_label)
     records = state["skills"]
-    legacy = read_json(args.home / ".agents" / ".skill-lock.json").get("skills", {})
-    failures = []
-    results = []
+    legacy_lock = (
+        read_json(dest.legacy_lock_file).get("skills", {})
+        if dest.legacy_lock_file is not None
+        else {}
+    )
+    legacy_links = (
+        load_legacy_links(dest.legacy_links_file)
+        if dest.legacy_links_file is not None
+        else None
+    )
 
-    def report_error(label, error):
-        if isinstance(error, subprocess.CalledProcessError):
-            reason = f"skills CLI exited with status {error.returncode}"
-        elif isinstance(error, subprocess.TimeoutExpired):
-            reason = f"skills CLI timed out after {error.timeout} seconds"
-        else:
-            reason = str(error)
-        results.append(f"❌ ERROR {label}: {reason}")
-        details = getattr(error, "stdout", None)
-        if isinstance(details, bytes):
-            details = details.decode("utf-8", errors="replace")
-        if isinstance(details, str) and details.strip():
-            # Strip terminal cursor/color sequences from captured CLI diagnostics.
-            details = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", details).strip()
-            results.append("\n".join("  " + line for line in details.splitlines()))
+    _check_safe_root(dest)
 
-    if root.exists() and (linked(root) or any(root.glob(".rig-*"))):
-        raise ValueError(
-            f"linked skills root or interrupted operation in {root}; inspect before retrying"
-        )
+    pending_fetches: dict[str, list[_PendingFetch]] = {}
 
-    pending = {}
-    for name, selection in selected.items():
-        target = root / name
+    for name in sorted(selected):
+        selection = selected[name]
         source, local = selection["source"], selection["local"]
+        target = dest.root / name
         previous = records.get(name)
         try:
-            current = digest(target) if target.exists() or target.is_symlink() else None
+            expected_link = (
+                dest.candidate_root / name
+                if dest.migrate_links and dest.candidate_root is not None
+                else None
+            )
+            migrating = expected_link is not None and matches_link(
+                target, expected_link
+            )
+            installed_digest = (
+                None if migrating or not exists_or_linked(target) else digest(target)
+            )
+            if (
+                previous
+                and installed_digest is not None
+                and installed_digest != previous["digest"]
+            ):
+                raise ValueError(
+                    "local edits detected; preserve or move to a custom skill"
+                )
+            if dest.require_shared_success and name in upstream_failures:
+                raise ValueError("shared skill reconciliation failed")
+
+            candidate = _resolve_candidate(dest, name, local, dry_run=dry_run)
+            candidate_ready = candidate is not None and (
+                not dry_run or (candidate / "SKILL.md").is_file()
+            )
+            wanted = (
+                digest(candidate) if candidate is not None and candidate_ready else None
+            )
+
             if previous and previous["source"] != source:
-                if not (
-                    args.adopt_existing
+                can_transfer = (
+                    adopt_existing
                     and local is not None
-                    and current == previous["digest"]
-                    and current == digest(local)
-                ):
+                    and installed_digest == previous["digest"]
+                    and wanted is not None
+                    and installed_digest == wanted
+                )
+                if not can_transfer:
                     raise ValueError(
                         "source changed; resolve ownership before replacing"
                     )
                 # An explicit, identical local fork can take over an owned copy.
                 previous = None
-            if previous and current and previous["digest"] != current:
-                raise ValueError(
-                    "local edits detected; preserve or move to a custom skill"
-                )
-            if current and not previous:
-                same_source = legacy.get(name, {}).get("source") == source.removeprefix(
-                    "remote:"
-                )
-                same_custom = local is not None and digest(local) == current
-                if not args.adopt_existing or not (same_source or same_custom):
+
+            if installed_digest is not None and not previous:
+                if not adopt_existing:
                     raise ValueError(
                         "unmanaged installation; adoption requires matching source and --adopt-existing"
                     )
-                if not args.dry_run:
-                    records[name] = {"source": source, "digest": current}
-                    save_json(state_file, state)
-                results.append(f"{'WOULD ADOPT' if args.dry_run else 'ADOPTED'} {name}")
-            refresh = current is None or local is not None or args.command == "update"
-            if not refresh:
-                results.append(f"OK {name}")
-                continue
-            if local is not None:
-                wanted = digest(local)
-                if current == wanted:
-                    results.append(f"OK {name}")
+                if candidate is not None and not candidate_ready:
+                    ctx.outcomes.append(
+                        SkillOutcome(
+                            dest.name,
+                            name,
+                            "would_adopt",
+                            detail="if downloaded contents match",
+                        )
+                    )
                     continue
-            if args.dry_run:
-                results.append(
-                    f"WOULD {'INSTALL' if current is None else 'UPDATE'} {name}"
+                same_legacy_source = (
+                    dest.legacy_lock_file is not None
+                    and legacy_lock.get(name, {}).get("source")
+                    == source.removeprefix("remote:")
+                )
+                same_candidate = wanted is not None and wanted == installed_digest
+                if not (same_legacy_source or same_candidate):
+                    raise ValueError(
+                        "unmanaged installation; adoption requires matching source and --adopt-existing"
+                    )
+                if not dry_run:
+                    records[name] = {"source": source, "digest": installed_digest}
+                    save_json(dest.state_file, state)
+                ctx.outcomes.append(
+                    SkillOutcome(
+                        dest.name,
+                        name,
+                        "would_adopt" if dry_run else "adopted",
+                    )
+                )
+                if wanted is not None and installed_digest == wanted:
+                    continue
+
+            actions = planned_actions(
+                migrating=migrating, installed_digest=installed_digest
+            )
+            if candidate is not None and not candidate_ready:
+                ctx.outcomes.append(
+                    SkillOutcome(
+                        dest.name,
+                        name,
+                        actions.planned,
+                        detail="if shared install succeeds",
+                    )
                 )
                 continue
-            pending.setdefault(source, []).append((name, local, current))
-        except (ValueError, OSError, subprocess.SubprocessError) as error:
-            failures.append(name)
-            report_error(name, error)
 
-    for source, items in pending.items():
+            if wanted is not None and installed_digest == wanted:
+                ctx.outcomes.append(SkillOutcome(dest.name, name, "ok"))
+                continue
+
+            refresh = (
+                installed_digest is None or candidate is not None or command == "update"
+            )
+            if not refresh:
+                ctx.outcomes.append(SkillOutcome(dest.name, name, "ok"))
+                continue
+
+            if dry_run:
+                ctx.outcomes.append(SkillOutcome(dest.name, name, actions.planned))
+                continue
+
+            if candidate is not None:
+                assert wanted is not None
+                dest.root.mkdir(parents=True, exist_ok=True)
+                record: Ownership = {"source": source, "digest": wanted}
+                publish(
+                    candidate,
+                    target,
+                    state,
+                    record,
+                    dest.state_file,
+                    expected_link=expected_link if migrating else None,
+                )
+                ctx.outcomes.append(SkillOutcome(dest.name, name, actions.completed))
+            else:
+                pending_fetches.setdefault(source, []).append(
+                    _PendingFetch(name, installed_digest)
+                )
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            ctx.failures.append(name)
+            ctx.record_error(dest.name, name, error)
+
+    for source, items in pending_fetches.items():
         try:
             with tempfile.TemporaryDirectory(prefix="rig-fetch-") as staging:
-                downloaded = None
-                if items[0][1] is None:
-                    downloaded = download(
-                        [name for name, _, _ in items],
-                        source.removeprefix("remote:"),
-                        Path(staging),
-                    )
-                for name, local, current in items:
+                downloaded = fetcher(
+                    [item.name for item in items],
+                    source.removeprefix("remote:"),
+                    Path(staging),
+                )
+                for item in items:
                     try:
-                        target = root / name
-                        candidate = local if local is not None else downloaded / name
-                        # Verify each request: the CLI may silently skip missing names.
-                        wanted = digest(candidate)
-                        actual = (
-                            digest(target)
-                            if target.exists() or target.is_symlink()
-                            else None
-                        )
-                        if actual != current:
+                        if linked(dest.root):
                             raise ValueError(
                                 "installation changed during download; preserved"
                             )
-                        if wanted == current:
-                            results.append(f"UNCHANGED {name}")
+                        target = dest.root / item.name
+                        candidate = downloaded / item.name
+                        # Verify each request: the CLI may silently skip missing names.
+                        wanted = digest(candidate)
+                        actual = digest(target) if exists_or_linked(target) else None
+                        if actual != item.installed_digest:
+                            raise ValueError(
+                                "installation changed during download; preserved"
+                            )
+                        if wanted == item.installed_digest:
+                            ctx.outcomes.append(
+                                SkillOutcome(dest.name, item.name, "unchanged")
+                            )
                             continue
-                        root.mkdir(parents=True, exist_ok=True)
-                        record: Ownership = {"source": source, "digest": wanted}
-                        publish(candidate, target, state, record, state_file)
-                        results.append(
-                            f"{'INSTALLED' if current is None else 'UPDATED'} {name}"
+                        dest.root.mkdir(parents=True, exist_ok=True)
+                        record = {"source": source, "digest": wanted}
+                        publish(candidate, target, state, record, dest.state_file)
+                        actions = planned_actions(
+                            migrating=False, installed_digest=item.installed_digest
+                        )
+                        ctx.outcomes.append(
+                            SkillOutcome(dest.name, item.name, actions.completed)
                         )
                     except (ValueError, OSError) as error:
-                        failures.append(name)
-                        report_error(name, error)
+                        ctx.failures.append(item.name)
+                        ctx.record_error(dest.name, item.name, error)
         except (ValueError, OSError, subprocess.SubprocessError) as error:
-            failures.extend(name for name, _, _ in items)
-            report_error(source, error)
+            ctx.failures.extend(item.name for item in items)
+            ctx.record_error(dest.name, source, error)
 
-    removals = []
-    for name in sorted(set(records) - set(selected)):
-        target = root / name
+    legacy_link_names = set(legacy_links["links"]) if legacy_links else set()
+    for name in sorted((set(records) | legacy_link_names) - set(selected)):
+        target = dest.root / name
         try:
-            if target.exists() or target.is_symlink():
-                if digest(target) != records[name]["digest"]:
-                    raise ValueError("local edits detected; removal preserved")
-                removals.append(name)
-            elif not args.dry_run:
-                del records[name]
-                save_json(state_file, state)
-        except (ValueError, OSError) as error:
-            failures.append(name)
-            report_error(name, error)
-    if removals:
-        if not args.dry_run and sys.stdin.isatty():
-            print("\n⚠️ Remove managed skills: " + ", ".join(removals), flush=True)
-        confirmed = (
-            not args.dry_run
-            and sys.stdin.isatty()
-            and input("⚠️ Remove these managed skills? [y/N] ").strip().lower() == "y"
-        )
-        if confirmed:
-            for name in removals:
-                try:
-                    # Recheck after confirmation before deleting anything.
-                    if digest(root / name) != records[name]["digest"]:
-                        raise ValueError("changed during confirmation; preserved")
-                    shutil.rmtree(root / name)
+            if not exists_or_linked(target):
+                if not dry_run and name in records:
                     del records[name]
-                    save_json(state_file, state)
-                    results.append(f"REMOVED {name}")
-                except (ValueError, OSError) as error:
-                    failures.append(name)
-                    report_error(name, error)
+                    save_json(dest.state_file, state)
+                continue
+            expected_link = (
+                dest.candidate_root / name
+                if dest.migrate_links
+                and dest.candidate_root is not None
+                and name in legacy_link_names
+                and matches_link(target, dest.candidate_root / name)
+                else None
+            )
+            if expected_link is None:
+                if name not in records or digest(target) != records[name]["digest"]:
+                    raise ValueError("local edits detected; removal preserved")
+                expected_digest = records[name]["digest"]
+            else:
+                expected_digest = None
+            ctx.pending_removals.append(
+                _RemovalPlan(
+                    item=PendingRemoval(dest.name, name, target),
+                    destination=dest,
+                    state=state,
+                    expected_digest=expected_digest,
+                    expected_link=expected_link,
+                )
+            )
+        except (OSError, ValueError) as error:
+            ctx.failures.append(name)
+            ctx.record_error(dest.name, name, error)
+
+    return _DestinationState(dest, state, legacy_links)
+
+
+def reconcile(
+    command: Command,
+    manifest: Path | None = None,
+    home: Path | None = None,
+    repo: Path | None = None,
+    fetcher: Fetcher = download,
+    confirm: Confirm | None = None,
+    dry_run: bool = False,
+    adopt_existing: bool = False,
+) -> ReconcileReport:
+    repo_path = REPO if repo is None else repo
+    manifest_path = (
+        repo_path / "agents" / "skills.json" if manifest is None else manifest
+    )
+    home_path = Path.home() if home is None else home
+    confirm_fn = confirm_removals if confirm is None else confirm
+
+    selected = selections(read_json(manifest_path), repo_path)
+    state_dir = home_path / ".local" / "state" / "rig"
+    shared_root = home_path / ".agents" / "skills"
+    destinations = (
+        Destination(
+            name=".agents",
+            root=shared_root,
+            state_file=state_dir / "skills.json",
+            state_label="local state",
+            legacy_lock_file=home_path / ".agents" / ".skill-lock.json",
+        ),
+        Destination(
+            name=".claude",
+            root=home_path / ".claude" / "skills",
+            state_file=state_dir / "claude-skills.json",
+            state_label="Claude skill state",
+            candidate_root=shared_root,
+            legacy_links_file=state_dir / "claude-links.json",
+            migrate_links=True,
+            require_shared_success=True,
+        ),
+    )
+
+    ctx = _RunContext(outcomes=[], failures=[], pending_removals=[])
+    dest_states: list[_DestinationState] = []
+
+    for dest in destinations:
+        dest_state = reconcile_destination(
+            dest,
+            command=command,
+            selected=selected,
+            fetcher=fetcher,
+            dry_run=dry_run,
+            adopt_existing=adopt_existing,
+            upstream_failures=set(ctx.failures),
+            ctx=ctx,
+        )
+        dest_states.append(dest_state)
+
+    if ctx.pending_removals:
+        items = tuple(plan.item for plan in ctx.pending_removals)
+        confirmed = not dry_run and confirm_fn(items)
+        if confirmed:
+            # Remove mirror/link destinations before primary so legacy symlinks still resolve.
+            for plan in reversed(ctx.pending_removals):
+                name = plan.item.skill
+                target = plan.item.target
+                try:
+                    if linked(plan.destination.root):
+                        raise ValueError("changed during confirmation; preserved")
+                    if plan.expected_link is not None:
+                        if not matches_link(target, plan.expected_link):
+                            raise ValueError("changed during confirmation; preserved")
+                        target.unlink()
+                    else:
+                        if digest(target) != plan.expected_digest:
+                            raise ValueError("changed during confirmation; preserved")
+                        shutil.rmtree(target)
+                    plan.state["skills"].pop(name, None)
+                    save_json(plan.destination.state_file, plan.state)
+                    ctx.outcomes.append(
+                        SkillOutcome(plan.destination.name, name, "removed")
+                    )
+                except (OSError, ValueError) as error:
+                    ctx.failures.append(name)
+                    ctx.record_error(plan.destination.name, name, error)
         else:
-            results.append("REMOVE pending: " + ", ".join(removals))
-            if not args.dry_run:
-                failures.extend(removals)
-    reconcile_claude(args, selected, root, results, failures)
-    incomplete = len(set(failures))
-    action = f"{args.command} plan" if args.dry_run else args.command
-    status = "⚠️" if incomplete else "📋" if args.dry_run else "✅"
-    print(
-        f"{status} Skills {action}: {len(selected)} selected across .agents and .claude; "
+            for plan in ctx.pending_removals:
+                ctx.outcomes.append(
+                    SkillOutcome(
+                        plan.destination.name,
+                        plan.item.skill,
+                        "remove_pending",
+                    )
+                )
+                if not dry_run:
+                    ctx.failures.append(plan.item.skill)
+
+    for dest_state in dest_states:
+        dest = dest_state.destination
+        if (
+            not dry_run
+            and dest.legacy_links_file is not None
+            and dest.legacy_links_file.exists()
+            and dest_state.legacy_links is not None
+        ):
+            # Retain ownership only for old links still awaiting migration or removal.
+            dest_state.legacy_links["links"] = [
+                name
+                for name in dest_state.legacy_links["links"]
+                if name not in dest_state.state["skills"]
+                and (dest.root / name).is_symlink()
+            ]
+            save_json(dest.legacy_links_file, dest_state.legacy_links)
+
+    return ReconcileReport(
+        command=command,
+        dry_run=dry_run,
+        selected=tuple(sorted(selected)),
+        outcomes=tuple(ctx.outcomes),
+        failures=tuple(sorted(set(ctx.failures))),
+    )
+
+
+def format_report(report: ReconcileReport) -> list[str]:
+    incomplete = len(report.failures)
+    action = f"{report.command} plan" if report.dry_run else report.command
+    status = "⚠️" if incomplete else "📋" if report.dry_run else "✅"
+    summary = (
+        f"{status} Skills {action}: {len(report.selected)} selected across .agents and .claude; "
         f"{incomplete} incomplete."
     )
-    for result in results:
-        # Keep diagnostics and pending decisions visible. Dry runs also show plans.
-        if result.startswith(("❌ ERROR ", "  ")):
-            print(result)
-        elif result.startswith("CLAUDE ERROR "):
-            print(f"❌ {result}")
-        elif result.startswith(("REMOVE pending:", "CLAUDE REMOVE pending:")):
-            print(f"⚠️ {result}")
-        elif args.dry_run and result.startswith(("WOULD ", "CLAUDE WOULD ")):
-            print(f"📋 {result}")
-    return int(bool(failures))
+    lines = [summary]
+    dry_labels = {
+        "would_install": "WOULD INSTALL",
+        "would_update": "WOULD UPDATE",
+        "would_adopt": "WOULD ADOPT",
+        "would_migrate": "WOULD MIGRATE",
+    }
+    for outcome in report.outcomes:
+        prefix = "CLAUDE " if outcome.destination == ".claude" else ""
+        if outcome.action == "error":
+            lines.append(f"❌ {prefix}ERROR {outcome.skill}: {outcome.detail}")
+            if outcome.diagnostics:
+                lines.append(
+                    "\n".join("  " + line for line in outcome.diagnostics.splitlines())
+                )
+        elif outcome.action == "remove_pending":
+            lines.append(f"⚠️ {prefix}REMOVE pending: {outcome.skill}")
+        elif report.dry_run and outcome.action in dry_labels:
+            label = dry_labels[outcome.action]
+            suffix = f" ({outcome.detail})" if outcome.detail else ""
+            lines.append(f"📋 {prefix}{label} {outcome.skill}{suffix}")
+    return lines
 
 
 def main():
@@ -593,16 +832,30 @@ def main():
         help="adopt matching CLI installs or transfer ownership to an identical custom source",
     )
     args = parser.parse_args()
+
+    def run() -> int:
+        report = reconcile(
+            args.command,
+            manifest=args.manifest,
+            home=args.home,
+            repo=REPO,
+            dry_run=args.dry_run,
+            adopt_existing=args.adopt_existing,
+        )
+        for line in format_report(report):
+            print(line)
+        return report.exit_code
+
     # Refuse simultaneous writers, including sync versus explicit update.
     lock = args.home / ".local" / "state" / "rig" / "skills.lock"
     try:
         if args.dry_run:
-            return reconcile(args)
+            return run()
         lock.parent.mkdir(parents=True, exist_ok=True)
         with lock.open("x", encoding="utf-8") as stream:
             stream.write(str(os.getpid()))
         try:
-            return reconcile(args)
+            return run()
         finally:
             lock.unlink()
     except FileExistsError:
