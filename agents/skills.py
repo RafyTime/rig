@@ -94,9 +94,17 @@ class Destination:
     root: Path
     state_file: Path
     state_label: str
+    candidate_root: Path | None = None
     legacy_lock_file: Path | None = None
     legacy_links_file: Path | None = None
-    candidate_root: Path | None = None
+    migrate_links: bool = False
+    require_shared_success: bool = False
+
+
+@dataclass(frozen=True)
+class ActionPair:
+    planned: Action
+    completed: Action
 
 
 @dataclass(frozen=True)
@@ -109,10 +117,9 @@ class _RemovalPlan:
 
 
 @dataclass(frozen=True)
-class _PendingInstall:
+class _PendingFetch:
     name: str
-    local: Path | None
-    current: str | None
+    installed_digest: str | None
 
 
 @dataclass
@@ -377,96 +384,30 @@ def confirm_removals(removals: Sequence[PendingRemoval]) -> bool:
         return False
 
 
-def _transition(migrating: bool, current: str | None) -> tuple[Action, Action]:
+def planned_actions(*, migrating: bool, installed_digest: str | None) -> ActionPair:
     if migrating:
-        return "would_migrate", "migrated"
-    if current is None:
-        return "would_install", "installed"
-    return "would_update", "updated"
+        return ActionPair("would_migrate", "migrated")
+    if installed_digest is None:
+        return ActionPair("would_install", "installed")
+    return ActionPair("would_update", "updated")
 
 
-def _reconcile_mirror_skill(
-    dest: Destination,
-    *,
-    name: str,
-    source: str,
-    local: Path | None,
-    target: Path,
-    previous: Ownership | None,
-    current: str | None,
-    migrating: bool,
-    state: OwnershipState,
-    dry_run: bool,
-    adopt_existing: bool,
-    outcomes: list[SkillOutcome],
-) -> None:
-    assert dest.candidate_root is not None
-    records = state["skills"]
-    if current is not None and not previous and not adopt_existing:
+def _check_safe_root(dest: Destination) -> None:
+    if linked(dest.root) or (dest.root.exists() and any(dest.root.glob(".rig-*"))):
         raise ValueError(
-            "unmanaged installation; matching content and --adopt-existing required"
+            f"linked {dest.name} skills root or interrupted operation in {dest.root}; "
+            "inspect before retrying"
         )
-    if (
-        previous
-        and previous["source"] != source
-        and not (adopt_existing and local is not None)
-    ):
-        raise ValueError("source changed; resolve ownership before replacing")
-    shared_target = dest.candidate_root / name
-    candidate = local if (dry_run and local is not None) else shared_target
-    would_action, done_action = _transition(migrating, current)
-    if dry_run and not (candidate / "SKILL.md").is_file():
-        plan_action: Action = (
-            "would_adopt"
-            if (not migrating and current is not None and not previous)
-            else would_action
-        )
-        condition = (
-            "if downloaded contents match"
-            if plan_action == "would_adopt"
-            else "if shared install succeeds"
-        )
-        outcomes.append(SkillOutcome(dest.name, name, plan_action, detail=condition))
-        return
-    wanted = digest(candidate)
-    record: Ownership = {"source": source, "digest": wanted}
-    if (
-        previous
-        and previous["source"] != record["source"]
-        and not (adopt_existing and local is not None and current == wanted)
-    ):
-        raise ValueError("source changed; resolve ownership before replacing")
-    if current is not None and not previous:
-        if not (adopt_existing and current == wanted):
-            raise ValueError(
-                "unmanaged installation; matching content and --adopt-existing required"
-            )
-        if not dry_run:
-            records[name] = record
-            save_json(dest.state_file, state)
-        outcomes.append(
-            SkillOutcome(dest.name, name, "would_adopt" if dry_run else "adopted")
-        )
-        return
-    if current == wanted and previous:
-        if previous != record and not dry_run:
-            records[name] = record
-            save_json(dest.state_file, state)
-        outcomes.append(SkillOutcome(dest.name, name, "ok"))
-        return
-    if dry_run:
-        outcomes.append(SkillOutcome(dest.name, name, would_action))
-        return
-    dest.root.mkdir(parents=True, exist_ok=True)
-    publish(
-        shared_target,
-        target,
-        state,
-        record,
-        dest.state_file,
-        expected_link=shared_target if migrating else None,
-    )
-    outcomes.append(SkillOutcome(dest.name, name, done_action))
+
+
+def _resolve_candidate(
+    dest: Destination, name: str, local: Path | None, *, dry_run: bool
+) -> Path | None:
+    if dest.candidate_root is not None:
+        if dry_run and local is not None:
+            return local
+        return dest.candidate_root / name
+    return local
 
 
 def reconcile_destination(
@@ -493,13 +434,9 @@ def reconcile_destination(
         else None
     )
 
-    if linked(dest.root) or (dest.root.exists() and any(dest.root.glob(".rig-*"))):
-        raise ValueError(
-            f"linked {dest.name} skills root or interrupted operation in {dest.root}; "
-            "inspect before retrying"
-        )
+    _check_safe_root(dest)
 
-    pending: dict[str, list[_PendingInstall]] = {}
+    pending_fetches: dict[str, list[_PendingFetch]] = {}
 
     for name in sorted(selected):
         selection = selected[name]
@@ -507,59 +444,78 @@ def reconcile_destination(
         target = dest.root / name
         previous = records.get(name)
         try:
-            migrating = dest.candidate_root is not None and matches_link(
-                target, dest.candidate_root / name
+            expected_link = (
+                dest.candidate_root / name
+                if dest.migrate_links and dest.candidate_root is not None
+                else None
             )
-            current = (
+            migrating = expected_link is not None and matches_link(
+                target, expected_link
+            )
+            installed_digest = (
                 None if migrating or not exists_or_linked(target) else digest(target)
             )
-            if previous and current is not None and current != previous["digest"]:
+            if (
+                previous
+                and installed_digest is not None
+                and installed_digest != previous["digest"]
+            ):
                 raise ValueError(
                     "local edits detected; preserve or move to a custom skill"
                 )
-            if dest.candidate_root is not None and name in upstream_failures:
+            if dest.require_shared_success and name in upstream_failures:
                 raise ValueError("shared skill reconciliation failed")
 
-            if dest.candidate_root is not None:
-                _reconcile_mirror_skill(
-                    dest,
-                    name=name,
-                    source=source,
-                    local=local,
-                    target=target,
-                    previous=previous,
-                    current=current,
-                    migrating=migrating,
-                    state=state,
-                    dry_run=dry_run,
-                    adopt_existing=adopt_existing,
-                    outcomes=ctx.outcomes,
-                )
-                continue
+            candidate = _resolve_candidate(dest, name, local, dry_run=dry_run)
+            candidate_ready = candidate is not None and (
+                not dry_run or (candidate / "SKILL.md").is_file()
+            )
+            wanted = (
+                digest(candidate) if candidate is not None and candidate_ready else None
+            )
 
             if previous and previous["source"] != source:
-                if not (
+                can_transfer = (
                     adopt_existing
                     and local is not None
-                    and current == previous["digest"]
-                    and current == digest(local)
-                ):
+                    and installed_digest == previous["digest"]
+                    and wanted is not None
+                    and installed_digest == wanted
+                )
+                if not can_transfer:
                     raise ValueError(
                         "source changed; resolve ownership before replacing"
                     )
                 # An explicit, identical local fork can take over an owned copy.
                 previous = None
-            if current is not None and not previous:
-                same_source = legacy_lock.get(name, {}).get(
-                    "source"
-                ) == source.removeprefix("remote:")
-                same_custom = local is not None and digest(local) == current
-                if not adopt_existing or not (same_source or same_custom):
+
+            if installed_digest is not None and not previous:
+                if not adopt_existing:
+                    raise ValueError(
+                        "unmanaged installation; adoption requires matching source and --adopt-existing"
+                    )
+                if candidate is not None and not candidate_ready:
+                    ctx.outcomes.append(
+                        SkillOutcome(
+                            dest.name,
+                            name,
+                            "would_adopt",
+                            detail="if downloaded contents match",
+                        )
+                    )
+                    continue
+                same_legacy_source = (
+                    dest.legacy_lock_file is not None
+                    and legacy_lock.get(name, {}).get("source")
+                    == source.removeprefix("remote:")
+                )
+                same_candidate = wanted is not None and wanted == installed_digest
+                if not (same_legacy_source or same_candidate):
                     raise ValueError(
                         "unmanaged installation; adoption requires matching source and --adopt-existing"
                     )
                 if not dry_run:
-                    records[name] = {"source": source, "digest": current}
+                    records[name] = {"source": source, "digest": installed_digest}
                     save_json(dest.state_file, state)
                 ctx.outcomes.append(
                     SkillOutcome(
@@ -568,60 +524,95 @@ def reconcile_destination(
                         "would_adopt" if dry_run else "adopted",
                     )
                 )
-            refresh = current is None or local is not None or command == "update"
+                if wanted is not None and installed_digest == wanted:
+                    continue
+
+            actions = planned_actions(
+                migrating=migrating, installed_digest=installed_digest
+            )
+            if candidate is not None and not candidate_ready:
+                ctx.outcomes.append(
+                    SkillOutcome(
+                        dest.name,
+                        name,
+                        actions.planned,
+                        detail="if shared install succeeds",
+                    )
+                )
+                continue
+
+            if wanted is not None and installed_digest == wanted:
+                ctx.outcomes.append(SkillOutcome(dest.name, name, "ok"))
+                continue
+
+            refresh = (
+                installed_digest is None or candidate is not None or command == "update"
+            )
             if not refresh:
                 ctx.outcomes.append(SkillOutcome(dest.name, name, "ok"))
                 continue
-            if local is not None:
-                wanted = digest(local)
-                if current == wanted:
-                    ctx.outcomes.append(SkillOutcome(dest.name, name, "ok"))
-                    continue
+
             if dry_run:
-                would_action, _ = _transition(False, current)
-                ctx.outcomes.append(SkillOutcome(dest.name, name, would_action))
+                ctx.outcomes.append(SkillOutcome(dest.name, name, actions.planned))
                 continue
-            pending.setdefault(source, []).append(_PendingInstall(name, local, current))
+
+            if candidate is not None:
+                assert wanted is not None
+                dest.root.mkdir(parents=True, exist_ok=True)
+                record: Ownership = {"source": source, "digest": wanted}
+                publish(
+                    candidate,
+                    target,
+                    state,
+                    record,
+                    dest.state_file,
+                    expected_link=expected_link if migrating else None,
+                )
+                ctx.outcomes.append(SkillOutcome(dest.name, name, actions.completed))
+            else:
+                pending_fetches.setdefault(source, []).append(
+                    _PendingFetch(name, installed_digest)
+                )
         except (ValueError, OSError, subprocess.SubprocessError) as error:
             ctx.failures.append(name)
             ctx.record_error(dest.name, name, error)
 
-    for source, items in pending.items():
+    for source, items in pending_fetches.items():
         try:
             with tempfile.TemporaryDirectory(prefix="rig-fetch-") as staging:
-                downloaded = None
-                if items[0].local is None:
-                    downloaded = fetcher(
-                        [item.name for item in items],
-                        source.removeprefix("remote:"),
-                        Path(staging),
-                    )
+                downloaded = fetcher(
+                    [item.name for item in items],
+                    source.removeprefix("remote:"),
+                    Path(staging),
+                )
                 for item in items:
                     try:
-                        target = dest.root / item.name
-                        if item.local is not None:
-                            candidate = item.local
-                        else:
-                            assert downloaded is not None
-                            candidate = downloaded / item.name
-                        # Verify each request: the CLI may silently skip missing names.
-                        wanted = digest(candidate)
-                        actual = digest(target) if exists_or_linked(target) else None
-                        if actual != item.current:
+                        if linked(dest.root):
                             raise ValueError(
                                 "installation changed during download; preserved"
                             )
-                        if wanted == item.current:
+                        target = dest.root / item.name
+                        candidate = downloaded / item.name
+                        # Verify each request: the CLI may silently skip missing names.
+                        wanted = digest(candidate)
+                        actual = digest(target) if exists_or_linked(target) else None
+                        if actual != item.installed_digest:
+                            raise ValueError(
+                                "installation changed during download; preserved"
+                            )
+                        if wanted == item.installed_digest:
                             ctx.outcomes.append(
                                 SkillOutcome(dest.name, item.name, "unchanged")
                             )
                             continue
                         dest.root.mkdir(parents=True, exist_ok=True)
-                        record: Ownership = {"source": source, "digest": wanted}
+                        record = {"source": source, "digest": wanted}
                         publish(candidate, target, state, record, dest.state_file)
-                        _, done_action = _transition(False, item.current)
+                        actions = planned_actions(
+                            migrating=False, installed_digest=item.installed_digest
+                        )
                         ctx.outcomes.append(
-                            SkillOutcome(dest.name, item.name, done_action)
+                            SkillOutcome(dest.name, item.name, actions.completed)
                         )
                     except (ValueError, OSError) as error:
                         ctx.failures.append(item.name)
@@ -641,7 +632,8 @@ def reconcile_destination(
                 continue
             expected_link = (
                 dest.candidate_root / name
-                if dest.candidate_root is not None
+                if dest.migrate_links
+                and dest.candidate_root is not None
                 and name in legacy_link_names
                 and matches_link(target, dest.candidate_root / name)
                 else None
@@ -701,8 +693,10 @@ def reconcile(
             root=home_path / ".claude" / "skills",
             state_file=state_dir / "claude-skills.json",
             state_label="Claude skill state",
-            legacy_links_file=state_dir / "claude-links.json",
             candidate_root=shared_root,
+            legacy_links_file=state_dir / "claude-links.json",
+            migrate_links=True,
+            require_shared_success=True,
         ),
     )
 
@@ -731,6 +725,8 @@ def reconcile(
                 name = plan.item.skill
                 target = plan.item.target
                 try:
+                    if linked(plan.destination.root):
+                        raise ValueError("changed during confirmation; preserved")
                     if plan.expected_link is not None:
                         if not matches_link(target, plan.expected_link):
                             raise ValueError("changed during confirmation; preserved")

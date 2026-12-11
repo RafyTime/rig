@@ -687,20 +687,20 @@ class SkillsTest(unittest.TestCase):
         }
         self.assertEqual(error_dests, {".agents", ".claude"})
 
-    def test_unattended_cli_run_preserves_pending_removals_and_exits_nonzero(self):
-        self.assertEqual(self.run_reconcile()[0].exit_code, 0)
-        self.set_manifest()
-        result = subprocess.run(
+    def run_cli(
+        self, *extra_args: str, input_text: str | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
             [
                 sys.executable,
                 str(SCRIPT),
-                "sync",
+                *extra_args,
                 "--manifest",
                 str(self.manifest),
                 "--home",
                 str(self.home),
             ],
-            input="",
+            input=input_text,
             env=dict(os.environ, PYTHONIOENCODING="utf-8"),
             capture_output=True,
             text=True,
@@ -708,6 +708,30 @@ class SkillsTest(unittest.TestCase):
             errors="replace",
             check=False,
         )
+
+    def test_root_replaced_with_junction_during_confirmation_is_preserved(self):
+        self.assertEqual(self.run_reconcile()[0].exit_code, 0)
+        outside = self.base / "outside-skills"
+        self.write_skill(outside / "one", "original")
+        self.set_manifest()
+
+        def swap_root_during_prompt(_removals):
+            shutil.rmtree(self.root)
+            make_junction(self.root, outside)
+            return True
+
+        report, _, confirm_calls = self.run_reconcile(confirm=swap_root_during_prompt)
+        self.assertEqual(len(confirm_calls), 1)
+        self.assertEqual(report.exit_code, 1)
+        self.assertTrue((outside / "one" / "SKILL.md").is_file())
+        self.assertIn(
+            "changed during confirmation", "\n".join(skills.format_report(report))
+        )
+
+    def test_unattended_cli_run_preserves_pending_removals_and_exits_nonzero(self):
+        self.assertEqual(self.run_reconcile()[0].exit_code, 0)
+        self.set_manifest()
+        result = self.run_cli("sync", input_text="")
         self.assertEqual(result.returncode, 1)
         self.assertIn("REMOVE pending: one", result.stdout)
         self.assertIn("CLAUDE REMOVE pending: one", result.stdout)
@@ -718,22 +742,7 @@ class SkillsTest(unittest.TestCase):
         lock = self.state_file.with_suffix(".lock")
         lock.parent.mkdir(parents=True)
         lock.write_text("another process", encoding="utf-8")
-        result = subprocess.run(
-            [
-                sys.executable,
-                str(SCRIPT),
-                "sync",
-                "--manifest",
-                str(self.manifest),
-                "--home",
-                str(self.home),
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
+        result = self.run_cli("sync")
         self.assertEqual(result.returncode, 1)
         self.assertIn("stale lock", result.stderr)
         self.assertEqual(lock.read_text(), "another process")
