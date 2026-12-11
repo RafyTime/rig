@@ -58,11 +58,11 @@ def inspect(command: str) -> Checkout:
     return Checkout(working_tree=Path(working_tree), dest_dir=Path(dest_dir))
 
 
-def run(command: str, *args: str) -> int:
+def run(command: str, *args: str, executable: str | None = None) -> int:
     """Run `chezmoi <command>` with inherited stdio.
 
     Chezmoi resolves its own configured source and destination, so this works from
     any directory, and its output, prompts, and exit code reach the caller unchanged.
     """
-    executable = tools.find(command, "chezmoi")
-    return tools.exit_code(command, "chezmoi", [executable, command, *args])
+    binary = tools.find(command, "chezmoi") if executable is None else executable
+    return tools.exit_code(command, "chezmoi", [binary, command, *args])

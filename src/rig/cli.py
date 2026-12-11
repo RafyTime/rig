@@ -44,10 +44,10 @@ def delegate(command: str, args: list[str], needs: tuple[tools.Tool, ...] = ()) 
     release.notify()
     try:
         # Check chezmoi before extra hook tools so a bare device reports chezmoi first.
-        tools.find(command, "chezmoi")
+        executable = tools.find(command, "chezmoi")
         for tool in needs:
             tools.find(command, tool)
-        code = chezmoi.run(command, *args)
+        code = chezmoi.run(command, *args, executable=executable)
     except tools.DependencyError as error:
         fail(error)
     raise typer.Exit(code)
@@ -100,10 +100,11 @@ def init(
     release.notify()
     try:
         try:
-            tools.find("init", "chezmoi")
+            executable = tools.find("init", "chezmoi")
         except tools.DependencyError:
             with errors.status(f"Installing chezmoi {bootstrap.CHEZMOI_VERSION}..."):
                 installed = bootstrap.install_chezmoi()
+            executable = str(installed)
             errors.print(f"Installed verified chezmoi to {installed}.")
             if shutil.which("chezmoi") is None:
                 errors.print(
@@ -113,7 +114,7 @@ def init(
         if bootstrap.is_configured(repo):
             typer.echo(f"Rig is already set up from {repo}.")
             raise typer.Exit()
-        code = chezmoi.run("init", repo)
+        code = chezmoi.run("init", repo, executable=executable)
     except (
         tools.DependencyError,
         chezmoi.ChezmoiError,
