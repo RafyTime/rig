@@ -141,16 +141,16 @@ checkout. Each selected name maps to `<source>/<name>/SKILL.md`. Add shared
 skills to the manifest. Direct CLI installs stay local until selected.
 
 ```sh
-rig skills sync            # Install missing selections, refresh custom skills
-rig skills sync --dry-run  # Plan without writes/downloads
-rig skills update          # Explicitly refresh selected downloaded skills
-rig skills update --dry-run  # Plan an update without downloading
+rig skills sync              # Install missing selections, refresh custom skills
+rig skills sync --dry-run    # Plan without writes/downloads
+rig skills update            # Explicitly refresh selected downloaded skills
+rig skills update <skill>    # Refresh only named selected skills
+rig skills update --dry-run  # Check upstream without modifying installed copies
 ```
 
 Sync keeps installed downloaded versions; only `rig skills update` refreshes
-them. For automation, the script entry points remain available from the repo
-root: `uv run --script agents/skills.py sync|update [--dry-run]` and
-`uv run update-skills.py [--dry-run]`.
+them. For automation, the script entry point remains available from the repo
+root: `uv run --script agents/skills.py sync|update [--dry-run] [skill ...]`.
 
 ### Adopt existing skills
 
@@ -184,8 +184,9 @@ from the global skills CLI.
 
 Rig downloads through a temporary CLI project and batches requests by source.
 It verifies each selected skill independently and keeps unchanged copies in
-place. Apply and explicit updates print a summary, errors, and pending
-removals. Dry runs also list planned changes.
+place. Apply and explicit updates print a summary, changed skills, and pending
+removals on stdout while keeping unchanged skills quiet and printing errors to
+stderr. Dry runs also list planned changes.
 
 ### Custom skills and forks
 
@@ -296,7 +297,9 @@ it distinguishes managed installs from unrelated files.
 Failures preserve existing content and return a nonzero exit code. Source
 changes or local modifications require manual resolution. Normal sync does not
 query upstream for deprecations; an explicit update reports a failed selection
-and preserves the installed copy. Dry runs plan actions without fetching sources.
+and preserves the installed copy. Sync dry runs plan actions without fetching
+sources; update dry runs stage upstream fetches to report what would change
+without modifying installed copies.
 
 The manifest was seeded from 30 CLI-recorded selections. Skills without source
 metadata remain installed and unlisted until classified. The earlier vendored

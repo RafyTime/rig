@@ -53,14 +53,12 @@ def delegate_to_engine(command: str, flags: list[str]) -> None:
     raise typer.Exit(code)
 
 
-DryRun = Annotated[
-    bool, typer.Option("--dry-run", help="Plan changes without downloads or writes.")
-]
-
-
 @app.command()
 def sync(
-    dry_run: DryRun = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Plan changes without downloads or writes."),
+    ] = False,
     adopt_existing: Annotated[
         bool,
         typer.Option(
@@ -80,6 +78,22 @@ def sync(
 
 
 @app.command()
-def update(dry_run: DryRun = False) -> None:
+def update(
+    skills: Annotated[
+        list[str] | None,
+        typer.Argument(
+            help="Optional selected skill names to refresh (defaults to all)."
+        ),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run", help="Check upstream without modifying installed copies."
+        ),
+    ] = False,
+) -> None:
     """Refresh selected downloaded skills from upstream."""
-    delegate_to_engine("update", ["--dry-run"] if dry_run else [])
+    flags = ["--dry-run"] if dry_run else []
+    if skills:
+        flags.extend(["--", *skills])
+    delegate_to_engine("update", flags)

@@ -122,6 +122,8 @@ def test_sync_restores_missing_selections_and_refreshes_custom_but_keeps_downloa
 
     assert first.returncode == 0, first.stdout + first.stderr
     assert "Skills sync: 2 selected" in first.stdout
+    assert "INSTALLED one" in first.stdout
+    assert "INSTALLED mine" in first.stdout
     assert device.installed("one") == device.installed("one", ".claude") == "one v1"
     assert device.installed("mine") == "mine v1"
 
@@ -133,6 +135,9 @@ def test_sync_restores_missing_selections_and_refreshes_custom_but_keeps_downloa
     second = device.rig("sync")
 
     assert second.returncode == 0, second.stdout + second.stderr
+    assert "INSTALLED two" in second.stdout
+    assert "UPDATED mine" in second.stdout
+    assert "one" not in second.stdout
     assert device.installed("one") == "one v1"
     assert device.installed("two") == "two v1"
     assert device.installed("mine") == device.installed("mine", ".claude") == "mine v2"
@@ -157,6 +162,11 @@ def test_update_refreshes_selected_downloads_and_keeps_ownership_protections(
 
     assert result.returncode == 1
     assert "1 incomplete" in result.stdout
+    assert "UPDATED one" in result.stdout
+    assert "CLAUDE UPDATED one" in result.stdout
+    assert "UPDATED two" in result.stdout
+    assert "ERROR" not in result.stdout
+    assert "CLAUDE ERROR two: local edits detected" in result.stderr
     assert device.installed("one") == device.installed("one", ".claude") == "one v2"
     assert device.installed("two") == "two v2"
     assert device.installed("two", ".claude") == "local edit"
@@ -164,14 +174,44 @@ def test_update_refreshes_selected_downloads_and_keeps_ownership_protections(
 
 
 @needs_chezmoi_and_uv
-def test_dry_runs_plan_without_downloads_or_writes(device: Device):
-    device.select(["one"], [])
+def test_update_filters_to_named_skills_and_rejects_unknown(device: Device):
+    device.select(["one", "two"], [])
     device.upstream("one", "one v1")
+    device.upstream("two", "two v1")
+    assert device.rig("sync").returncode == 0
+    device.upstream("one", "one v2")
+    device.upstream("two", "two v2")
+
+    targeted = device.rig("update", "one")
+
+    assert targeted.returncode == 0, targeted.stdout + targeted.stderr
+    assert "UPDATED one" in targeted.stdout
+    assert "CLAUDE UPDATED one" in targeted.stdout
+    assert "two" not in targeted.stdout
+    assert device.installed("one") == device.installed("one", ".claude") == "one v2"
+    assert device.installed("two") == device.installed("two", ".claude") == "two v1"
+    assert device.downloads() == [["one", "two"], ["one"]]
+
+    unknown = device.rig("update", "nope")
+
+    assert unknown.returncode == 1
+    assert unknown.stdout == ""
+    assert "unknown or unselected skill: nope" in unknown.stderr
+    assert device.downloads() == [["one", "two"], ["one"]]
+
+
+@needs_chezmoi_and_uv
+def test_dry_runs_plan_without_modifying_installed_copies(device: Device):
+    device.select(["one", "two"], [])
+    device.upstream("one", "one v1")
+    device.upstream("two", "two v1")
 
     sync_plan = device.rig("sync", "--dry-run")
 
     assert sync_plan.returncode == 0, sync_plan.stdout + sync_plan.stderr
     assert "WOULD INSTALL one" in sync_plan.stdout
+    assert "WOULD INSTALL two" in sync_plan.stdout
+    assert device.downloads() == []
     assert not (device.home / ".agents").exists()
     assert not (device.home / ".local").exists()
 
@@ -182,8 +222,10 @@ def test_dry_runs_plan_without_downloads_or_writes(device: Device):
 
     assert update_plan.returncode == 0, update_plan.stdout + update_plan.stderr
     assert "WOULD UPDATE one" in update_plan.stdout
-    assert device.installed("one") == "one v1"
-    assert device.downloads() == [["one"]]
+    assert "CLAUDE WOULD UPDATE one" in update_plan.stdout
+    assert "two" not in update_plan.stdout
+    assert device.installed("one") == device.installed("one", ".claude") == "one v1"
+    assert device.installed("two") == device.installed("two", ".claude") == "two v1"
 
 
 @needs_chezmoi_and_uv
@@ -198,7 +240,8 @@ def test_sync_adopts_matching_existing_copies_only_when_asked(device: Device):
     plan = device.rig("sync", "--adopt-existing", "--dry-run")
 
     assert refused.returncode == 1
-    assert "unmanaged installation" in refused.stdout
+    assert "ERROR" not in refused.stdout
+    assert "unmanaged installation" in refused.stderr
     assert plan.returncode == 0, plan.stdout + plan.stderr
     assert "WOULD ADOPT mine" in plan.stdout
     assert not (device.home / ".local/state/rig/skills.json").exists()
@@ -206,6 +249,8 @@ def test_sync_adopts_matching_existing_copies_only_when_asked(device: Device):
     adopted = device.rig("sync", "--adopt-existing")
 
     assert adopted.returncode == 0, adopted.stdout + adopted.stderr
+    assert "ADOPTED mine" in adopted.stdout
+    assert "CLAUDE ADOPTED mine" in adopted.stdout
     assert device.rig("sync").returncode == 0
 
 
