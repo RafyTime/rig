@@ -137,7 +137,7 @@ class _RunContext:
     staged_digests: dict[str, str]
     unverified: set[str]
 
-    def record_error(self, destination: str, label: str, error: Exception) -> str:
+    def record_error(self, destination: str, label: str, error: Exception) -> None:
         reason, diagnostics = format_error(error)
         self.outcomes.append(
             SkillOutcome(
@@ -148,7 +148,17 @@ class _RunContext:
                 diagnostics=diagnostics,
             )
         )
-        return reason
+
+    def record_unverified(self, destination: str, name: str) -> None:
+        self.unverified.add(name)
+        self.outcomes.append(
+            SkillOutcome(
+                destination,
+                name,
+                "unverified",
+                detail="upstream check failed",
+            )
+        )
 
 
 @dataclass(frozen=True)
@@ -476,30 +486,31 @@ def reconcile_destination(
                 )
             if dest.require_shared_success and name in upstream_failures:
                 if dry_run and name in ctx.unverified:
-                    ctx.outcomes.append(
-                        SkillOutcome(
-                            dest.name,
-                            name,
-                            "unverified",
-                            detail="upstream check failed",
-                        )
-                    )
+                    ctx.record_unverified(dest.name, name)
                     continue
                 raise ValueError("shared skill reconciliation failed")
 
             candidate = _resolve_candidate(dest, name, local, dry_run=dry_run)
-            staged_wanted = (
+            staged_digest = (
                 ctx.staged_digests.get(name)
                 if dry_run and dest.candidate_root is not None
                 else None
             )
-            candidate_ready = staged_wanted is not None or (
+            # Only mirror destinations may defer to a shared remote install on dry runs;
+            # local custom sources must already be readable.
+            defer_candidate = (
+                dry_run
+                and dest.candidate_root is not None
+                and local is None
+                and staged_digest is None
+            )
+            candidate_ready = staged_digest is not None or (
                 candidate is not None
-                and (not dry_run or (candidate / "SKILL.md").is_file())
+                and (not defer_candidate or (candidate / "SKILL.md").is_file())
             )
             wanted = (
-                staged_wanted
-                if staged_wanted is not None
+                staged_digest
+                if staged_digest is not None
                 else digest(candidate)
                 if candidate is not None and candidate_ready
                 else None
@@ -653,26 +664,15 @@ def reconcile_destination(
                         )
                     except (ValueError, OSError) as error:
                         ctx.failures.append(item.name)
-                        reason = ctx.record_error(dest.name, item.name, error)
+                        ctx.record_error(dest.name, item.name, error)
                         if dry_run:
-                            ctx.unverified.add(item.name)
-                            ctx.outcomes.append(
-                                SkillOutcome(
-                                    dest.name,
-                                    item.name,
-                                    "unverified",
-                                    detail=reason,
-                                )
-                            )
+                            ctx.record_unverified(dest.name, item.name)
         except (ValueError, OSError, subprocess.SubprocessError) as error:
             ctx.failures.extend(item.name for item in items)
-            reason = ctx.record_error(dest.name, source, error)
+            ctx.record_error(dest.name, source, error)
             if dry_run:
                 for item in items:
-                    ctx.unverified.add(item.name)
-                    ctx.outcomes.append(
-                        SkillOutcome(dest.name, item.name, "unverified", detail=reason)
-                    )
+                    ctx.record_unverified(dest.name, item.name)
 
     if check_removals:
         legacy_link_names = set(legacy_links["links"]) if legacy_links else set()
@@ -838,12 +838,16 @@ def reconcile(
             and dest.legacy_links_file.exists()
             and dest_state.legacy_links is not None
         ):
-            # Retain ownership only for old links still awaiting migration or removal.
+            # Retain ownership only for old links still awaiting migration or removal;
+            # targeted updates leave unrelated legacy entries untouched.
             dest_state.legacy_links["links"] = [
                 name
                 for name in dest_state.legacy_links["links"]
-                if name not in dest_state.state["skills"]
-                and (dest.root / name).is_symlink()
+                if (only and name not in selected)
+                or (
+                    name not in dest_state.state["skills"]
+                    and (dest.root / name).is_symlink()
+                )
             ]
             save_json(dest.legacy_links_file, dest_state.legacy_links)
 

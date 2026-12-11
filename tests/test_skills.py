@@ -76,9 +76,14 @@ class SkillsTest(unittest.TestCase):
         return path
 
     def default_fetch(self, names: list[str], source: str, stage: Path) -> Path:
+        return self.stage_skills(names, stage, "original")
+
+    def stage_skills(
+        self, names: list[str], stage: Path, content: str = "updated"
+    ) -> Path:
         root = stage / ".agents" / "skills"
         for name in names:
-            self.write_skill(root / name)
+            self.write_skill(root / name, content)
         return root
 
     def run_reconcile(
@@ -844,10 +849,7 @@ class SkillsTest(unittest.TestCase):
         def flaky_upstream(names, source, stage):
             if source == "owner/pack":
                 raise subprocess.CalledProcessError(1, "skills", output="offline\n")
-            root = stage / ".agents" / "skills"
-            for name in names:
-                self.write_skill(root / name, "updated")
-            return root
+            return self.stage_skills(names, stage, "updated")
 
         report, _, _ = self.run_reconcile("update", dry_run=True, fetch=flaky_upstream)
         self.assertEqual(report.exit_code, 1)
@@ -855,8 +857,9 @@ class SkillsTest(unittest.TestCase):
         formatted = skills.format_report(report)
         stdout = "\n".join(formatted.stdout)
         stderr = "\n".join(formatted.stderr)
-        self.assertIn("⚠️ UNVERIFIED one", stdout)
-        self.assertIn("⚠️ CLAUDE UNVERIFIED one", stdout)
+        self.assertIn("⚠️ UNVERIFIED one (upstream check failed)", stdout)
+        self.assertIn("⚠️ CLAUDE UNVERIFIED one (upstream check failed)", stdout)
+        self.assertNotIn("exited with status", stdout)
         self.assertNotIn("WOULD UPDATE one", stdout)
         self.assertIn("📋 WOULD UPDATE two", stdout)
         self.assertIn("📋 CLAUDE WOULD UPDATE two", stdout)
@@ -864,27 +867,39 @@ class SkillsTest(unittest.TestCase):
         self.assertIn("offline", stderr)
         self.assertEqual((self.root / "two" / "SKILL.md").read_text(), "original")
 
+    def test_update_dry_run_fails_when_custom_source_is_missing(self):
+        self.set_manifest({"./custom": ["missing"]})
+        report, _, _ = self.run_reconcile("update", dry_run=True)
+        self.assertEqual(report.exit_code, 1)
+        formatted = skills.format_report(report)
+        self.assertNotIn("WOULD INSTALL", "\n".join(formatted.stdout))
+        self.assertNotIn("WOULD UPDATE", "\n".join(formatted.stdout))
+        self.assertIn("ERROR missing", "\n".join(formatted.stderr))
+
     def test_update_filters_to_named_skills_without_touching_others_or_proposing_removals(
         self,
     ):
         self.set_manifest({"owner/pack": ["one", "two"], "other/pack": ["three"]})
         self.assertEqual(self.run_reconcile()[0].exit_code, 0)
-        # Unselect "three" to prove filtered update does not remove unselected skills.
+        # Unselect "three" and seed an unrelated legacy link entry to prove targeted
+        # updates neither remove unselected skills nor prune unrelated link state.
         self.set_manifest({"owner/pack": ["one", "two"]})
-
-        def newer(names, source, stage):
-            root = stage / ".agents" / "skills"
-            for name in names:
-                self.write_skill(root / name, "updated")
-            return root
+        legacy_links = self.home / ".local" / "state" / "rig" / "claude-links.json"
+        self.write_json(legacy_links, {"version": 1, "links": ["unrelated"]})
 
         report, fetch_calls, confirm_calls = self.run_reconcile(
-            "update", fetch=newer, confirm=lambda _: True, only=["one"]
+            "update",
+            fetch=lambda names, _source, stage: self.stage_skills(
+                names, stage, "updated"
+            ),
+            confirm=lambda _: True,
+            only=["one"],
         )
         self.assertEqual(report.exit_code, 0)
         self.assertEqual(report.selected, ("one",))
         self.assertEqual(fetch_calls, [(["one"], "owner/pack")])
         self.assertEqual(confirm_calls, [])
+        self.assertEqual(self.read_json(legacy_links)["links"], ["unrelated"])
         self.assertEqual((self.root / "one" / "SKILL.md").read_text(), "updated")
         self.assertEqual((self.claude_root / "one" / "SKILL.md").read_text(), "updated")
         self.assertEqual((self.root / "two" / "SKILL.md").read_text(), "original")

@@ -150,7 +150,8 @@ rig skills update --dry-run  # Check upstream without modifying installed copies
 
 Sync keeps installed downloaded versions; only `rig skills update` refreshes
 them. For automation, the script entry point remains available from the repo
-root: `uv run --script agents/skills.py sync|update [--dry-run] [skill ...]`.
+root: `uv run --script agents/skills.py sync [--dry-run]` and
+`uv run --script agents/skills.py update [--dry-run] [skill ...]`.
 
 ### Adopt existing skills
 
