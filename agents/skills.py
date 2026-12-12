@@ -34,6 +34,7 @@ Action = Literal[
     "would_update",
     "would_adopt",
     "would_migrate",
+    "unverified",
     "remove_pending",
     "error",
 ]
@@ -89,6 +90,12 @@ class ReconcileReport:
 
 
 @dataclass(frozen=True)
+class FormattedReport:
+    stdout: tuple[str, ...]
+    stderr: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class Destination:
     name: str
     root: Path
@@ -127,6 +134,8 @@ class _RunContext:
     outcomes: list[SkillOutcome]
     failures: list[str]
     pending_removals: list[_RemovalPlan]
+    staged_digests: dict[str, str]
+    unverified: set[str]
 
     def record_error(self, destination: str, label: str, error: Exception) -> None:
         reason, diagnostics = format_error(error)
@@ -137,6 +146,17 @@ class _RunContext:
                 "error",
                 detail=reason,
                 diagnostics=diagnostics,
+            )
+        )
+
+    def record_unverified(self, destination: str, name: str) -> None:
+        self.unverified.add(name)
+        self.outcomes.append(
+            SkillOutcome(
+                destination,
+                name,
+                "unverified",
+                detail="upstream check failed",
             )
         )
 
@@ -420,6 +440,7 @@ def reconcile_destination(
     adopt_existing: bool,
     upstream_failures: set[str],
     ctx: _RunContext,
+    check_removals: bool = True,
 ) -> _DestinationState:
     state = load_ownership(dest.state_file, dest.state_label)
     records = state["skills"]
@@ -464,14 +485,35 @@ def reconcile_destination(
                     "local edits detected; preserve or move to a custom skill"
                 )
             if dest.require_shared_success and name in upstream_failures:
+                if dry_run and name in ctx.unverified:
+                    ctx.record_unverified(dest.name, name)
+                    continue
                 raise ValueError("shared skill reconciliation failed")
 
             candidate = _resolve_candidate(dest, name, local, dry_run=dry_run)
-            candidate_ready = candidate is not None and (
-                not dry_run or (candidate / "SKILL.md").is_file()
+            staged_digest = (
+                ctx.staged_digests.get(name)
+                if dry_run and dest.candidate_root is not None
+                else None
+            )
+            # Only mirror destinations may defer to a shared remote install on dry runs;
+            # local custom sources must already be readable.
+            defer_candidate = (
+                dry_run
+                and dest.candidate_root is not None
+                and local is None
+                and staged_digest is None
+            )
+            candidate_ready = staged_digest is not None or (
+                candidate is not None
+                and (not defer_candidate or (candidate / "SKILL.md").is_file())
             )
             wanted = (
-                digest(candidate) if candidate is not None and candidate_ready else None
+                staged_digest
+                if staged_digest is not None
+                else digest(candidate)
+                if candidate is not None and candidate_ready
+                else None
             )
 
             if previous and previous["source"] != source:
@@ -552,7 +594,7 @@ def reconcile_destination(
                 ctx.outcomes.append(SkillOutcome(dest.name, name, "ok"))
                 continue
 
-            if dry_run:
+            if dry_run and (candidate is not None or command != "update"):
                 ctx.outcomes.append(SkillOutcome(dest.name, name, actions.planned))
                 continue
 
@@ -595,6 +637,7 @@ def reconcile_destination(
                         candidate = downloaded / item.name
                         # Verify each request: the CLI may silently skip missing names.
                         wanted = digest(candidate)
+                        ctx.staged_digests[item.name] = wanted
                         actual = digest(target) if exists_or_linked(target) else None
                         if actual != item.installed_digest:
                             raise ValueError(
@@ -605,57 +648,68 @@ def reconcile_destination(
                                 SkillOutcome(dest.name, item.name, "unchanged")
                             )
                             continue
-                        dest.root.mkdir(parents=True, exist_ok=True)
-                        record = {"source": source, "digest": wanted}
-                        publish(candidate, target, state, record, dest.state_file)
                         actions = planned_actions(
                             migrating=False, installed_digest=item.installed_digest
                         )
+                        if dry_run:
+                            ctx.outcomes.append(
+                                SkillOutcome(dest.name, item.name, actions.planned)
+                            )
+                            continue
+                        dest.root.mkdir(parents=True, exist_ok=True)
+                        record = {"source": source, "digest": wanted}
+                        publish(candidate, target, state, record, dest.state_file)
                         ctx.outcomes.append(
                             SkillOutcome(dest.name, item.name, actions.completed)
                         )
                     except (ValueError, OSError) as error:
                         ctx.failures.append(item.name)
                         ctx.record_error(dest.name, item.name, error)
+                        if dry_run:
+                            ctx.record_unverified(dest.name, item.name)
         except (ValueError, OSError, subprocess.SubprocessError) as error:
             ctx.failures.extend(item.name for item in items)
             ctx.record_error(dest.name, source, error)
+            if dry_run:
+                for item in items:
+                    ctx.record_unverified(dest.name, item.name)
 
-    legacy_link_names = set(legacy_links["links"]) if legacy_links else set()
-    for name in sorted((set(records) | legacy_link_names) - set(selected)):
-        target = dest.root / name
-        try:
-            if not exists_or_linked(target):
-                if not dry_run and name in records:
-                    del records[name]
-                    save_json(dest.state_file, state)
-                continue
-            expected_link = (
-                dest.candidate_root / name
-                if dest.migrate_links
-                and dest.candidate_root is not None
-                and name in legacy_link_names
-                and matches_link(target, dest.candidate_root / name)
-                else None
-            )
-            if expected_link is None:
-                if name not in records or digest(target) != records[name]["digest"]:
-                    raise ValueError("local edits detected; removal preserved")
-                expected_digest = records[name]["digest"]
-            else:
-                expected_digest = None
-            ctx.pending_removals.append(
-                _RemovalPlan(
-                    item=PendingRemoval(dest.name, name, target),
-                    destination=dest,
-                    state=state,
-                    expected_digest=expected_digest,
-                    expected_link=expected_link,
+    if check_removals:
+        legacy_link_names = set(legacy_links["links"]) if legacy_links else set()
+        for name in sorted((set(records) | legacy_link_names) - set(selected)):
+            target = dest.root / name
+            try:
+                if not exists_or_linked(target):
+                    if not dry_run and name in records:
+                        del records[name]
+                        save_json(dest.state_file, state)
+                    continue
+                expected_link = (
+                    dest.candidate_root / name
+                    if dest.migrate_links
+                    and dest.candidate_root is not None
+                    and name in legacy_link_names
+                    and matches_link(target, dest.candidate_root / name)
+                    else None
                 )
-            )
-        except (OSError, ValueError) as error:
-            ctx.failures.append(name)
-            ctx.record_error(dest.name, name, error)
+                if expected_link is None:
+                    if name not in records or digest(target) != records[name]["digest"]:
+                        raise ValueError("local edits detected; removal preserved")
+                    expected_digest = records[name]["digest"]
+                else:
+                    expected_digest = None
+                ctx.pending_removals.append(
+                    _RemovalPlan(
+                        item=PendingRemoval(dest.name, name, target),
+                        destination=dest,
+                        state=state,
+                        expected_digest=expected_digest,
+                        expected_link=expected_link,
+                    )
+                )
+            except (OSError, ValueError) as error:
+                ctx.failures.append(name)
+                ctx.record_error(dest.name, name, error)
 
     return _DestinationState(dest, state, legacy_links)
 
@@ -669,6 +723,7 @@ def reconcile(
     confirm: Confirm | None = None,
     dry_run: bool = False,
     adopt_existing: bool = False,
+    only: Sequence[str] | None = None,
 ) -> ReconcileReport:
     repo_path = REPO if repo is None else repo
     manifest_path = (
@@ -677,7 +732,20 @@ def reconcile(
     home_path = Path.home() if home is None else home
     confirm_fn = confirm_removals if confirm is None else confirm
 
-    selected = selections(read_json(manifest_path), repo_path)
+    all_selected = selections(read_json(manifest_path), repo_path)
+    if only:
+        if command != "update":
+            raise ValueError("skill filtering is only supported with `update`")
+        unknown = list(dict.fromkeys(name for name in only if name not in all_selected))
+        if unknown:
+            label = "skill" if len(unknown) == 1 else "skills"
+            raise ValueError(f"unknown or unselected {label}: {', '.join(unknown)}")
+        wanted_names = set(only)
+        selected = {
+            name: all_selected[name] for name in all_selected if name in wanted_names
+        }
+    else:
+        selected = all_selected
     state_dir = home_path / ".local" / "state" / "rig"
     shared_root = home_path / ".agents" / "skills"
     destinations = (
@@ -700,7 +768,13 @@ def reconcile(
         ),
     )
 
-    ctx = _RunContext(outcomes=[], failures=[], pending_removals=[])
+    ctx = _RunContext(
+        outcomes=[],
+        failures=[],
+        pending_removals=[],
+        staged_digests={},
+        unverified=set(),
+    )
     dest_states: list[_DestinationState] = []
 
     for dest in destinations:
@@ -713,6 +787,7 @@ def reconcile(
             adopt_existing=adopt_existing,
             upstream_failures=set(ctx.failures),
             ctx=ctx,
+            check_removals=not bool(only),
         )
         dest_states.append(dest_state)
 
@@ -763,12 +838,16 @@ def reconcile(
             and dest.legacy_links_file.exists()
             and dest_state.legacy_links is not None
         ):
-            # Retain ownership only for old links still awaiting migration or removal.
+            # Retain ownership only for old links still awaiting migration or removal;
+            # targeted updates leave unrelated legacy entries untouched.
             dest_state.legacy_links["links"] = [
                 name
                 for name in dest_state.legacy_links["links"]
-                if name not in dest_state.state["skills"]
-                and (dest.root / name).is_symlink()
+                if (only and name not in selected)
+                or (
+                    name not in dest_state.state["skills"]
+                    and (dest.root / name).is_symlink()
+                )
             ]
             save_json(dest.legacy_links_file, dest_state.legacy_links)
 
@@ -781,7 +860,7 @@ def reconcile(
     )
 
 
-def format_report(report: ReconcileReport) -> list[str]:
+def format_report(report: ReconcileReport) -> FormattedReport:
     incomplete = len(report.failures)
     action = f"{report.command} plan" if report.dry_run else report.command
     status = "⚠️" if incomplete else "📋" if report.dry_run else "✅"
@@ -789,33 +868,52 @@ def format_report(report: ReconcileReport) -> list[str]:
         f"{status} Skills {action}: {len(report.selected)} selected across .agents and .claude; "
         f"{incomplete} incomplete."
     )
-    lines = [summary]
+    stdout = [summary]
+    stderr: list[str] = []
     dry_labels = {
         "would_install": "WOULD INSTALL",
         "would_update": "WOULD UPDATE",
         "would_adopt": "WOULD ADOPT",
         "would_migrate": "WOULD MIGRATE",
     }
+    mutation_labels = {
+        "installed": "INSTALLED",
+        "updated": "UPDATED",
+        "adopted": "ADOPTED",
+        "migrated": "MIGRATED",
+        "removed": "REMOVED",
+    }
     for outcome in report.outcomes:
         prefix = "CLAUDE " if outcome.destination == ".claude" else ""
         if outcome.action == "error":
-            lines.append(f"❌ {prefix}ERROR {outcome.skill}: {outcome.detail}")
+            stderr.append(f"❌ {prefix}ERROR {outcome.skill}: {outcome.detail}")
             if outcome.diagnostics:
-                lines.append(
+                stderr.append(
                     "\n".join("  " + line for line in outcome.diagnostics.splitlines())
                 )
         elif outcome.action == "remove_pending":
-            lines.append(f"⚠️ {prefix}REMOVE pending: {outcome.skill}")
+            stdout.append(f"⚠️ {prefix}REMOVE pending: {outcome.skill}")
+        elif outcome.action == "unverified":
+            suffix = f" ({outcome.detail})" if outcome.detail else ""
+            stdout.append(f"⚠️ {prefix}UNVERIFIED {outcome.skill}{suffix}")
         elif report.dry_run and outcome.action in dry_labels:
             label = dry_labels[outcome.action]
             suffix = f" ({outcome.detail})" if outcome.detail else ""
-            lines.append(f"📋 {prefix}{label} {outcome.skill}{suffix}")
-    return lines
+            stdout.append(f"📋 {prefix}{label} {outcome.skill}{suffix}")
+        elif not report.dry_run and outcome.action in mutation_labels:
+            label = mutation_labels[outcome.action]
+            stdout.append(f"✅ {prefix}{label} {outcome.skill}")
+    return FormattedReport(stdout=tuple(stdout), stderr=tuple(stderr))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["sync", "update"])
+    parser.add_argument(
+        "skills",
+        nargs="*",
+        help="optional selected skill names to update",
+    )
     parser.add_argument(
         "--manifest", type=Path, default=REPO / "agents" / "skills.json"
     )
@@ -831,7 +929,7 @@ def main():
         action="store_true",
         help="adopt matching CLI installs or transfer ownership to an identical custom source",
     )
-    args = parser.parse_args()
+    args = parser.parse_intermixed_args()
 
     def run() -> int:
         report = reconcile(
@@ -841,9 +939,13 @@ def main():
             repo=REPO,
             dry_run=args.dry_run,
             adopt_existing=args.adopt_existing,
+            only=args.skills or None,
         )
-        for line in format_report(report):
+        formatted = format_report(report)
+        for line in formatted.stdout:
             print(line)
+        for line in formatted.stderr:
+            print(line, file=sys.stderr)
         return report.exit_code
 
     # Refuse simultaneous writers, including sync versus explicit update.
