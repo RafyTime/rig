@@ -6,7 +6,8 @@ from typing import Annotated
 
 import typer
 
-from rig import bootstrap, chezmoi, release, skills, tools
+from rig import bootstrap, chezmoi, release, tools
+from rig import skills as skills_engine
 from rig.report import errors, fail
 
 app = typer.Typer(
@@ -142,7 +143,7 @@ def init(
 def delegate_to_skills_engine(command: str, flags: list[str]) -> None:
     show_release_notice()
     try:
-        code = skills.run_engine(command, *flags)
+        code = skills_engine.run_engine(command, *flags)
     except (tools.DependencyError, chezmoi.ChezmoiError) as error:
         fail(error)
     raise typer.Exit(code)
@@ -174,11 +175,10 @@ def skills_sync(
 
 @skills_app.command("update")
 def skills_update(
-    selected: Annotated[
+    skills: Annotated[
         list[str] | None,
         typer.Argument(
-            metavar="[SKILLS]...",
-            help="Optional selected skill names to refresh (defaults to all).",
+            help="Optional selected skill names to refresh (defaults to all)."
         ),
     ] = None,
     dry_run: Annotated[
@@ -190,8 +190,8 @@ def skills_update(
 ) -> None:
     """Refresh selected downloaded skills from upstream."""
     flags = ["--dry-run"] if dry_run else []
-    if selected:
-        flags.extend(["--", *selected])
+    if skills:
+        flags.extend(["--", *skills])
     delegate_to_skills_engine("update", flags)
 
 
@@ -207,12 +207,12 @@ def self_update() -> None:
         )
     except (release.ReleaseError, tools.DependencyError) as error:
         fail(error)
-    if outcome.status == "up_to_date":
-        typer.echo(
-            f"rig {outcome.current} is up to date "
-            f"(latest stable release: {outcome.latest})."
-        )
-    elif outcome.status == "upgraded":
-        typer.echo(f"Upgraded rig {outcome.current} to {outcome.latest}.")
-    if outcome.code != 0:
-        raise typer.Exit(outcome.code)
+    match outcome:
+        case release.UpToDate(current, latest):
+            typer.echo(
+                f"rig {current} is up to date (latest stable release: {latest})."
+            )
+        case release.Upgraded(current, latest):
+            typer.echo(f"Upgraded rig {current} to {latest}.")
+        case release.UpgradeInterrupted(code=code):
+            raise typer.Exit(code)

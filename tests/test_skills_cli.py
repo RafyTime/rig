@@ -391,7 +391,7 @@ def test_skills_help_exposes_sync_and_update_subcommands():
     assert sync_help.returncode == 0, sync_help.stderr
     assert "--dry-run" in sync_help.stdout and "--adopt-existing" in sync_help.stdout
     assert update_help.returncode == 0, update_help.stderr
-    assert "[SKILLS]..." in update_help.stdout and "--dry-run" in update_help.stdout
+    assert "[skills]..." in update_help.stdout and "--dry-run" in update_help.stdout
 
 
 @needs_chezmoi_and_uv

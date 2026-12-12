@@ -19,7 +19,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import NamedTuple
 
 from rig import tools
 
@@ -66,13 +66,31 @@ class ReleaseNotice:
 
 
 @dataclass(frozen=True)
-class UpgradeOutcome:
-    """Structured result of running a CLI upgrade."""
+class UpToDate:
+    """The installed CLI already matches or exceeds the latest stable release."""
 
-    status: Literal["up_to_date", "upgraded", "interrupted"]
     current: Version
     latest: Version
-    code: int = 0
+
+
+@dataclass(frozen=True)
+class Upgraded:
+    """The installed CLI was upgraded to the latest stable release."""
+
+    current: Version
+    latest: Version
+
+
+@dataclass(frozen=True)
+class UpgradeInterrupted:
+    """The CLI upgrade was interrupted or stopped by a signal."""
+
+    current: Version
+    latest: Version
+    code: int
+
+
+type UpgradeOutcome = UpToDate | Upgraded | UpgradeInterrupted
 
 
 def installed() -> Version:
@@ -206,17 +224,13 @@ def update_cli(
     with checking():
         latest = latest_stable()
     if latest.version <= current:
-        return UpgradeOutcome(
-            status="up_to_date", current=current, latest=latest.version
-        )
+        return UpToDate(current=current, latest=latest.version)
     if on_upgrade is not None:
         on_upgrade(current, latest.version)
     code = upgrade(latest)
     if code == 0:
-        return UpgradeOutcome(status="upgraded", current=current, latest=latest.version)
-    return UpgradeOutcome(
-        status="interrupted", current=current, latest=latest.version, code=code
-    )
+        return Upgraded(current=current, latest=latest.version)
+    return UpgradeInterrupted(current=current, latest=latest.version, code=code)
 
 
 def install_command(release: Release, uv: str = "uv") -> list[str]:

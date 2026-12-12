@@ -202,8 +202,7 @@ def test_windows_recovery_restores_moved_files_on_interrupt_or_start_failure(
     monkeypatch.setattr(tools.subprocess, "run", fail_run)
 
     if isinstance(failure, KeyboardInterrupt):
-        assert rig_release.update_cli() == rig_release.UpgradeOutcome(
-            status="interrupted",
+        assert rig_release.update_cli() == rig_release.UpgradeInterrupted(
             current=rig_release.Version(0, 3, 0),
             latest=rig_release.Version(99, 0, 0),
             code=130,
