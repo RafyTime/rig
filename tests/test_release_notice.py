@@ -1,6 +1,7 @@
 """Tell interactive users about newer stable CLI releases during normal use."""
 
 import os
+import select
 import socket
 import threading
 import time
@@ -108,16 +109,22 @@ def test_unreachable_release_service_leaves_the_command_usable(
     assert result.stderr == ""
 
 
-def test_development_build_runs_the_command_without_a_notice(
-    tmp_path: Path, device: dict[str, str], latest: Path
+def test_development_build_skips_daily_check_and_network_calls(
+    tmp_path: Path, device: dict[str, str]
 ):
-    publish(latest, "v99.0.0")
-
-    result = rig("diff", env=development_build(tmp_path, device))
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        port = silent.getsockname()[1]
+        env = development_build(
+            tmp_path, dict(device, RIG_RELEASES_URL=f"http://127.0.0.1:{port}")
+        )
+        result = rig("diff", env=env)
+        readable, _, _ = select.select([silent], [], [], 0)
 
     assert result.returncode == 7
     assert result.stdout.strip() == "chezmoi diff"
     assert result.stderr == ""
+    assert not last_check(device).exists()
+    assert readable == []
 
 
 @contextmanager

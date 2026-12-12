@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tomllib
 from importlib.metadata import version
 from pathlib import Path
@@ -42,6 +43,7 @@ def test_newer_release_is_installed_by_uv_without_touching_the_checkout(
     result = rig("self", "update", env=device)
 
     assert result.returncode == 0, result.stderr
+    assert f"Upgrading rig {version('rig')} to 99.0.0..." in result.stderr
     # Only uv runs; chezmoi, and so the checkout and skills, stay untouched.
     installer, outcome = result.stdout.strip().splitlines()
     assert installer == (
@@ -200,13 +202,87 @@ def test_windows_recovery_restores_moved_files_on_interrupt_or_start_failure(
     monkeypatch.setattr(tools.subprocess, "run", fail_run)
 
     if isinstance(failure, KeyboardInterrupt):
-        assert rig_release.update_cli() == 130
+        assert rig_release.update_cli() == rig_release.UpgradeOutcome(
+            status="interrupted",
+            current=rig_release.Version(0, 3, 0),
+            latest=rig_release.Version(99, 0, 0),
+            code=130,
+        )
     else:
         with pytest.raises(tools.DependencyError, match="could not start uv"):
             rig_release.update_cli()
 
     assert "Upgraded" not in capsys.readouterr().out
     assert launcher.read_bytes() == b"original launcher"
+
+
+def stale_temp_layout(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+    """Create a temp directory with stale, locked, and unrelated self-update dirs."""
+    temp_root = tmp_path / "temp"
+    stale = temp_root / "rig-self-update-stale"
+    locked = temp_root / "rig-self-update-locked"
+    unrelated = temp_root / "other-dir"
+    for directory in (stale, locked, unrelated):
+        directory.mkdir(parents=True)
+    (stale / "0-rig.exe").write_bytes(b"old launcher")
+    (locked / "0-rig.exe").write_bytes(b"in-use launcher")
+    (unrelated / "keep.txt").write_text("keep")
+    return temp_root, stale, locked, unrelated
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows self-update temp cleanup")
+def test_windows_self_update_prunes_stale_temp_dirs_and_ignores_locked_ones(
+    tmp_path: Path, device: dict[str, str], latest: Path
+):
+    publish(latest, "v99.0.0")
+    temp_root, stale, locked, unrelated = stale_temp_layout(tmp_path)
+
+    with (locked / "0-rig.exe").open("rb"):
+        result = rig(
+            "self",
+            "update",
+            env=dict(device, TEMP=str(temp_root), TMP=str(temp_root)),
+        )
+
+    assert result.returncode == 0, result.stderr
+    assert not stale.exists()
+    assert locked.exists()
+    assert (unrelated / "keep.txt").read_text() == "keep"
+
+
+def test_windows_stale_temp_cleanup_tolerates_locked_dir_and_preserves_other_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    temp_root, stale, locked, unrelated = stale_temp_layout(tmp_path)
+    plain_file = temp_root / "rig-self-update-note.txt"
+    plain_file.write_text("not a directory")
+
+    real_rmtree = shutil.rmtree
+
+    def flaky_rmtree(path: Path, *, ignore_errors: bool = False) -> None:
+        if Path(path) == locked:
+            if ignore_errors:
+                return
+            raise PermissionError("file in use")
+        real_rmtree(path, ignore_errors=ignore_errors)
+
+    monkeypatch.setattr(rig_release.sys, "platform", "win32")
+    monkeypatch.setattr(rig_release, "running_files", list)
+    monkeypatch.setattr(rig_release.tempfile, "gettempdir", lambda: str(temp_root))
+    monkeypatch.setattr(rig_release.shutil, "rmtree", flaky_rmtree)
+    monkeypatch.setattr(tools, "find", lambda *_args, **_kwargs: "uv")
+    monkeypatch.setattr(tools, "run", lambda *_args, **_kwargs: tools.Result(0))
+
+    assert (
+        rig_release.upgrade(
+            rig_release.Release("v99.0.0", rig_release.Version(99, 0, 0))
+        )
+        == 0
+    )
+    assert not stale.exists()
+    assert locked.exists()
+    assert unrelated.exists()
+    assert plain_file.exists()
 
 
 def test_failed_install_keeps_uv_output_and_names_the_manual_command(

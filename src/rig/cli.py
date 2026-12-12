@@ -14,9 +14,22 @@ app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
 )
-app.add_typer(skills.app, name="skills")
+skills_app = typer.Typer(
+    help="Sync and update skills from the active Rig checkout.",
+    no_args_is_help=True,
+)
+app.add_typer(skills_app, name="skills")
 self_app = typer.Typer(help="Manage the installed rig CLI.", no_args_is_help=True)
 app.add_typer(self_app, name="self")
+
+
+def show_release_notice() -> None:
+    notice = release.check_notice()
+    if notice is not None:
+        errors.print(
+            f"rig {notice.latest} is available (installed: {notice.current}). "
+            "Run `rig self update` to upgrade."
+        )
 
 
 def show_version(value: bool) -> None:
@@ -41,7 +54,7 @@ def root(
 
 
 def delegate(command: str, args: list[str], needs: tuple[tools.Tool, ...] = ()) -> None:
-    release.notify()
+    show_release_notice()
     try:
         # Check chezmoi before extra hook tools so a bare device reports chezmoi first.
         executable = tools.find(command, "chezmoi")
@@ -97,7 +110,7 @@ def init(
     ] = bootstrap.DEFAULT_REPO,
 ) -> None:
     """Set up this device's Rig checkout without applying it."""
-    release.notify()
+    show_release_notice()
     try:
         try:
             executable = tools.find("init", "chezmoi")
@@ -126,12 +139,80 @@ def init(
     raise typer.Exit(code)
 
 
+def delegate_to_skills_engine(command: str, flags: list[str]) -> None:
+    show_release_notice()
+    try:
+        code = skills.run_engine(command, *flags)
+    except (tools.DependencyError, chezmoi.ChezmoiError) as error:
+        fail(error)
+    raise typer.Exit(code)
+
+
+@skills_app.command("sync")
+def skills_sync(
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Plan changes without downloads or writes."),
+    ] = False,
+    adopt_existing: Annotated[
+        bool,
+        typer.Option(
+            "--adopt-existing",
+            help="Adopt matching existing installs, or transfer ownership to an "
+            "identical custom skill.",
+        ),
+    ] = False,
+) -> None:
+    """Install missing selections and refresh custom skills; keep downloaded versions."""
+    flags = []
+    if dry_run:
+        flags.append("--dry-run")
+    if adopt_existing:
+        flags.append("--adopt-existing")
+    delegate_to_skills_engine("sync", flags)
+
+
+@skills_app.command("update")
+def skills_update(
+    selected: Annotated[
+        list[str] | None,
+        typer.Argument(
+            metavar="[SKILLS]...",
+            help="Optional selected skill names to refresh (defaults to all).",
+        ),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run", help="Check upstream without modifying installed copies."
+        ),
+    ] = False,
+) -> None:
+    """Refresh selected downloaded skills from upstream."""
+    flags = ["--dry-run"] if dry_run else []
+    if selected:
+        flags.extend(["--", *selected])
+    delegate_to_skills_engine("update", flags)
+
+
 @self_app.command("update")
 def self_update() -> None:
     """Upgrade rig to the latest stable release; the checkout and skills stay as-is."""
     try:
-        code = release.update_cli()
+        outcome = release.update_cli(
+            checking=lambda: errors.status("Checking for the latest rig release..."),
+            on_upgrade=lambda current, latest: errors.print(
+                f"Upgrading rig {current} to {latest}..."
+            ),
+        )
     except (release.ReleaseError, tools.DependencyError) as error:
         fail(error)
-    if code != 0:
-        raise typer.Exit(code)
+    if outcome.status == "up_to_date":
+        typer.echo(
+            f"rig {outcome.current} is up to date "
+            f"(latest stable release: {outcome.latest})."
+        )
+    elif outcome.status == "upgraded":
+        typer.echo(f"Upgraded rig {outcome.current} to {outcome.latest}.")
+    if outcome.code != 0:
+        raise typer.Exit(outcome.code)

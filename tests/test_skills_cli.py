@@ -381,6 +381,19 @@ def test_skills_resolves_working_tree_and_dest_dir_from_chezmoi_config(tmp_path:
     ]
 
 
+def test_skills_help_exposes_sync_and_update_subcommands():
+    group = rig("skills", "--help")
+    sync_help = rig("skills", "sync", "--help")
+    update_help = rig("skills", "update", "--help")
+
+    assert group.returncode == 0, group.stderr
+    assert "sync" in group.stdout and "update" in group.stdout
+    assert sync_help.returncode == 0, sync_help.stderr
+    assert "--dry-run" in sync_help.stdout and "--adopt-existing" in sync_help.stdout
+    assert update_help.returncode == 0, update_help.stderr
+    assert "[SKILLS]..." in update_help.stdout and "--dry-run" in update_help.stdout
+
+
 @needs_chezmoi_and_uv
 def test_uninitialized_checkout_stops_with_recovery_step(device: Device):
     (device.checkout / "agents/skills.py").unlink()
