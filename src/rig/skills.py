@@ -5,7 +5,7 @@ from typing import Annotated
 
 import typer
 
-from rig import chezmoi, release
+from rig import chezmoi, release, tools
 from rig.report import fail
 
 app = typer.Typer(
@@ -20,8 +20,8 @@ def run_engine(command: str, *flags: str) -> int:
     """Run `skills.py <command>` from chezmoi's working tree against its destination."""
     name = f"skills {command}"
     # Check chezmoi before uv so a bare device reports chezmoi first, and uv before running chezmoi.
-    chezmoi.find(name, "chezmoi")
-    uv = chezmoi.find(name, "uv")
+    tools.find(name, "chezmoi")
+    uv = tools.find(name, "uv")
     checkout = chezmoi.inspect(name)
     engine = checkout.working_tree / "agents" / "skills.py"
     if not engine.is_file():
@@ -41,14 +41,14 @@ def run_engine(command: str, *flags: str) -> int:
         str(checkout.dest_dir),
         *flags,
     ]
-    return chezmoi.exit_code(name, "uv", argv, env=environment)
+    return tools.exit_code(name, "uv", argv, env=environment)
 
 
 def delegate_to_engine(command: str, flags: list[str]) -> None:
     release.notify()
     try:
         code = run_engine(command, *flags)
-    except (chezmoi.DependencyError, chezmoi.ChezmoiError) as error:
+    except (tools.DependencyError, chezmoi.ChezmoiError) as error:
         fail(error)
     raise typer.Exit(code)
 

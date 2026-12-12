@@ -9,7 +9,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import threading
@@ -24,6 +23,7 @@ from typing import NamedTuple
 
 import typer
 
+from rig import tools
 from rig.report import errors
 
 # Test hooks that point rig at a fixture release service and Git repository; not
@@ -33,7 +33,6 @@ RELEASES_URL = os.environ.get(
     "RIG_RELEASES_URL", "https://api.github.com/repos/RafyTime/rig/releases/latest"
 )
 SOURCE = os.environ.get("RIG_RELEASE_SOURCE", "https://github.com/RafyTime/rig")
-UV_INSTALL = "https://docs.astral.sh/uv/getting-started/installation/"
 # Short, so an unreachable release service barely delays the requested command.
 NOTICE_TIMEOUT = 2
 CHECK_INTERVAL = 24 * 60 * 60  # Seconds between release notice checks.
@@ -181,7 +180,7 @@ def interactive() -> bool:
     return sys.stdin.isatty() and sys.stderr.isatty()
 
 
-def update_cli() -> None:
+def update_cli() -> int:
     """Install the latest stable release if it is newer than the running CLI."""
     current = installed()
     with errors.status("Checking for the latest rig release..."):
@@ -190,39 +189,47 @@ def update_cli() -> None:
         typer.echo(
             f"rig {current} is up to date (latest stable release: {latest.version})."
         )
-        return
+        return 0
     errors.print(f"Upgrading rig {current} to {latest.version}...")
-    upgrade(latest)
-    typer.echo(f"Upgraded rig {current} to {latest.version}.")
+    code = upgrade(latest)
+    if code == 0:
+        typer.echo(f"Upgraded rig {current} to {latest.version}.")
+    return code
 
 
 def install_command(release: Release, uv: str = "uv") -> list[str]:
     return [uv, "tool", "install", "--force", f"git+{SOURCE}@{release.tag}"]
 
 
-def upgrade(release: Release) -> None:
-    """Have uv replace the installed CLI with `release`, streaming uv's output."""
-    uv = shutil.which("uv")
-    if uv is None:
-        raise ReleaseError(
-            f"rig needs uv to install rig {release.version}, but it is not on PATH. "
-            f"Install it from {UV_INSTALL} and try again."
-        )
+class _Interrupted(Exception):
+    """Signal that uv was interrupted or killed by a signal so moved files restore."""
+
+    def __init__(self, code: int) -> None:
+        self.code = code
+
+
+def upgrade(release: Release) -> int:
+    """Have uv replace the installed CLI with `release`, streaming uv's output.
+
+    Returns 0 on success, or the shell exit code if uv was interrupted or killed
+    by a signal; raises DependencyError or ReleaseError on other failures.
+    """
+    uv = tools.find(None, "uv", purpose=f"to install rig {release.version}")
     command = install_command(release, uv)
-    with running_files_moved_aside(release):
-        try:
-            code = subprocess.run(command, check=False).returncode
-        except OSError as error:
-            raise ReleaseError(
-                f"rig could not start uv at {uv}: {error}. "
-                f"Reinstall it from {UV_INSTALL} and try again."
-            ) from error
-        if code != 0:
-            raise ReleaseError(
-                f"uv could not install rig {release.version} (exit status {code}). "
-                f"Fix the problem uv reported, then run `rig self update` again, or "
-                f"run `{' '.join(install_command(release))}` yourself."
-            )
+    try:
+        with running_files_moved_aside(release):
+            result = tools.run(None, "uv", command)
+            if result.interrupted:
+                raise _Interrupted(result.code)
+            if result.code != 0:
+                raise ReleaseError(
+                    f"uv could not install rig {release.version} (exit status {result.code}). "
+                    f"Fix the problem uv reported, then run `rig self update` again, or "
+                    f"run `{' '.join(install_command(release))}` yourself."
+                )
+    except _Interrupted as interrupted:
+        return interrupted.code
+    return 0
 
 
 def running_files() -> list[Path]:
@@ -283,7 +290,7 @@ def running_files_moved_aside(release: Release) -> Generator[None]:
         ) from error
     try:
         yield
-    except ReleaseError:
+    except BaseException:
         try:
             restore()
         except OSError as error:

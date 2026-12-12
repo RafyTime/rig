@@ -11,6 +11,9 @@ from pathlib import Path
 import pytest
 from test_cli import REPO, fake_tool, rig
 
+from rig import release as rig_release
+from rig import tools
+
 
 @pytest.fixture
 def device(tmp_path: Path, latest: Path):
@@ -131,6 +134,79 @@ def test_missing_uv_stops_with_install_step(
     assert_fails_with(
         result, "rig needs uv to install rig 99.0.0", "https://docs.astral.sh/uv/"
     )
+
+
+def test_uv_that_cannot_start_stops_with_install_step(
+    tmp_path: Path, device: dict[str, str], latest: Path
+):
+    publish(latest, "v99.0.0")
+    broken_dir = tmp_path / "broken-uv"
+    broken_dir.mkdir()
+    broken = broken_dir / ("uv.exe" if os.name == "nt" else "uv")
+    broken.write_bytes(b"not an executable")
+    broken.chmod(0o755)
+
+    result = rig("self", "update", env=dict(device, PATH=str(broken_dir)))
+
+    assert_fails_with(
+        result,
+        "rig could not start uv",
+        "https://docs.astral.sh/uv/getting-started/installation/",
+    )
+    assert "Upgraded" not in result.stdout
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX signals")
+def test_uv_killed_by_signal_reports_shell_status(
+    tmp_path: Path, device: dict[str, str], latest: Path
+):
+    publish(latest, "v99.0.0")
+    signal_dir = tmp_path / "signal-uv"
+    signal_dir.mkdir()
+    uv = signal_dir / "uv"
+    uv.write_text("#!/bin/sh\nkill -TERM $$\n")
+    uv.chmod(0o755)
+
+    result = rig("self", "update", env=dict(device, PATH=f"{signal_dir}:/bin:/usr/bin"))
+
+    assert result.returncode == 128 + 15
+    assert "Upgraded" not in result.stdout
+    assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize("failure", [KeyboardInterrupt(), OSError("cannot start")])
+def test_windows_recovery_restores_moved_files_on_interrupt_or_start_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure: BaseException,
+):
+    launcher = tmp_path / "rig.exe"
+    launcher.write_bytes(b"original launcher")
+    monkeypatch.setattr(rig_release.sys, "platform", "win32")
+    monkeypatch.setattr(rig_release, "running_files", lambda: [launcher])
+    monkeypatch.setattr(rig_release, "installed", lambda: rig_release.Version(0, 3, 0))
+    monkeypatch.setattr(
+        rig_release,
+        "latest_stable",
+        lambda: rig_release.Release("v99.0.0", rig_release.Version(99, 0, 0)),
+    )
+    monkeypatch.setattr(tools, "find", lambda *_args, **_kwargs: "uv")
+
+    def fail_run(*_args, **_kwargs):
+        assert not launcher.exists()  # Moved aside before uv starts.
+        raise failure
+
+    monkeypatch.setattr(tools.subprocess, "run", fail_run)
+
+    if isinstance(failure, KeyboardInterrupt):
+        assert rig_release.update_cli() == 130
+    else:
+        with pytest.raises(tools.DependencyError, match="could not start uv"):
+            rig_release.update_cli()
+
+    assert "Upgraded" not in capsys.readouterr().out
+    assert launcher.read_bytes() == b"original launcher"
 
 
 def test_failed_install_keeps_uv_output_and_names_the_manual_command(

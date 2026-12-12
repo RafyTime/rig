@@ -6,7 +6,7 @@ from typing import Annotated
 
 import typer
 
-from rig import bootstrap, chezmoi, release, skills
+from rig import bootstrap, chezmoi, release, skills, tools
 from rig.report import errors, fail
 
 app = typer.Typer(
@@ -40,13 +40,15 @@ def root(
     pass
 
 
-def delegate(
-    command: str, args: list[str], needs: tuple[chezmoi.Tool, ...] = ()
-) -> None:
+def delegate(command: str, args: list[str], needs: tuple[tools.Tool, ...] = ()) -> None:
     release.notify()
     try:
-        code = chezmoi.run(command, *args, needs=needs)
-    except chezmoi.DependencyError as error:
+        # Check chezmoi before extra hook tools so a bare device reports chezmoi first.
+        executable = tools.find(command, "chezmoi")
+        for tool in needs:
+            tools.find(command, tool)
+        code = chezmoi.run(command, *args, executable=executable)
+    except tools.DependencyError as error:
         fail(error)
     raise typer.Exit(code)
 
@@ -98,10 +100,11 @@ def init(
     release.notify()
     try:
         try:
-            chezmoi.find("init", "chezmoi")
-        except chezmoi.DependencyError:
+            executable = tools.find("init", "chezmoi")
+        except tools.DependencyError:
             with errors.status(f"Installing chezmoi {bootstrap.CHEZMOI_VERSION}..."):
                 installed = bootstrap.install_chezmoi()
+            executable = str(installed)
             errors.print(f"Installed verified chezmoi to {installed}.")
             if shutil.which("chezmoi") is None:
                 errors.print(
@@ -111,9 +114,9 @@ def init(
         if bootstrap.is_configured(repo):
             typer.echo(f"Rig is already set up from {repo}.")
             raise typer.Exit()
-        code = chezmoi.run("init", repo)
+        code = chezmoi.run("init", repo, executable=executable)
     except (
-        chezmoi.DependencyError,
+        tools.DependencyError,
         chezmoi.ChezmoiError,
         bootstrap.SetupError,
     ) as error:
@@ -127,6 +130,8 @@ def init(
 def self_update() -> None:
     """Upgrade rig to the latest stable release; the checkout and skills stay as-is."""
     try:
-        release.update_cli()
-    except release.ReleaseError as error:
+        code = release.update_cli()
+    except (release.ReleaseError, tools.DependencyError) as error:
         fail(error)
+    if code != 0:
+        raise typer.Exit(code)

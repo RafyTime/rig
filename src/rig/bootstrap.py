@@ -9,12 +9,12 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
-from rig import chezmoi
+from rig import chezmoi, tools
 
 DEFAULT_REPO = "RafyTime/rig"
 CHEZMOI_VERSION = "2.74.2"
 INSTALL_HELP = (
-    "install chezmoi from https://www.chezmoi.io/install/ and run rig init again"
+    f"install chezmoi from {tools.INSTALL_URL['chezmoi']} and run rig init again"
 )
 
 
@@ -63,7 +63,7 @@ def canonical(repo: str) -> str:
 
 
 def install_chezmoi() -> Path:
-    """Install the official chezmoi release where `chezmoi.find` looks for it.
+    """Install the official chezmoi release where `tools.find` looks for it.
 
     The binary is written only after it matches the release's published checksum.
     """
@@ -102,7 +102,7 @@ def install_chezmoi() -> Path:
             f"The downloaded {asset} does not match the checksum published with "
             f"chezmoi {CHEZMOI_VERSION}, so rig did not install it. To continue, {INSTALL_HELP}."
         )
-    destination = chezmoi.local_bin() / (
+    destination = tools.local_bin() / (
         "chezmoi.exe" if sys.platform == "win32" else "chezmoi"
     )
     try:
