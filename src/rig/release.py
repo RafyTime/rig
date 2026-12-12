@@ -34,6 +34,7 @@ SOURCE = os.environ.get("RIG_RELEASE_SOURCE", "https://github.com/RafyTime/rig")
 NOTICE_TIMEOUT = 2
 CHECK_INTERVAL = 24 * 60 * 60  # Seconds between release notice checks.
 SELF_UPDATE_TEMP_PREFIX = "rig-self-update-"
+STALE_TEMP_AGE = 60  # Seconds before a self-update temp dir is treated as stale.
 
 
 class Version(NamedTuple):
@@ -247,6 +248,7 @@ class _Interrupted(Exception):
 def cleanup_stale_temp_dirs() -> None:
     """Best-effort removal of leftover Windows self-update temp directories."""
     root = Path(tempfile.gettempdir())
+    cutoff = time.time() - STALE_TEMP_AGE
     try:
         entries = list(root.iterdir())
     except OSError:
@@ -256,6 +258,8 @@ def cleanup_stale_temp_dirs() -> None:
             continue
         try:
             if entry.is_symlink() or not entry.is_dir():
+                continue
+            if entry.stat().st_mtime >= cutoff:
                 continue
         except OSError:
             continue

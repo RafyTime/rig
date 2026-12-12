@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import tomllib
 from importlib.metadata import version
 from pathlib import Path
@@ -215,18 +216,22 @@ def test_windows_recovery_restores_moved_files_on_interrupt_or_start_failure(
     assert launcher.read_bytes() == b"original launcher"
 
 
-def stale_temp_layout(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
-    """Create a temp directory with stale, locked, and unrelated self-update dirs."""
+def stale_temp_layout(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path]:
+    """Create a temp dir with stale, locked, fresh, and unrelated self-update dirs."""
     temp_root = tmp_path / "temp"
     stale = temp_root / "rig-self-update-stale"
     locked = temp_root / "rig-self-update-locked"
+    fresh = temp_root / "rig-self-update-fresh"
     unrelated = temp_root / "other-dir"
-    for directory in (stale, locked, unrelated):
+    for directory in (stale, locked, fresh, unrelated):
         directory.mkdir(parents=True)
     (stale / "0-rig.exe").write_bytes(b"old launcher")
     (locked / "0-rig.exe").write_bytes(b"in-use launcher")
     (unrelated / "keep.txt").write_text("keep")
-    return temp_root, stale, locked, unrelated
+    old = time.time() - rig_release.STALE_TEMP_AGE - 10
+    for directory in (stale, locked):
+        os.utime(directory, (old, old))
+    return temp_root, stale, locked, fresh, unrelated
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows self-update temp cleanup")
@@ -234,7 +239,7 @@ def test_windows_self_update_prunes_stale_temp_dirs_and_ignores_locked_ones(
     tmp_path: Path, device: dict[str, str], latest: Path
 ):
     publish(latest, "v99.0.0")
-    temp_root, stale, locked, unrelated = stale_temp_layout(tmp_path)
+    temp_root, stale, locked, fresh, unrelated = stale_temp_layout(tmp_path)
 
     with (locked / "0-rig.exe").open("rb"):
         result = rig(
@@ -246,13 +251,14 @@ def test_windows_self_update_prunes_stale_temp_dirs_and_ignores_locked_ones(
     assert result.returncode == 0, result.stderr
     assert not stale.exists()
     assert locked.exists()
+    assert fresh.exists()
     assert (unrelated / "keep.txt").read_text() == "keep"
 
 
 def test_windows_stale_temp_cleanup_tolerates_locked_dir_and_preserves_other_entries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    temp_root, stale, locked, unrelated = stale_temp_layout(tmp_path)
+    temp_root, stale, locked, fresh, unrelated = stale_temp_layout(tmp_path)
     plain_file = temp_root / "rig-self-update-note.txt"
     plain_file.write_text("not a directory")
 
@@ -280,6 +286,7 @@ def test_windows_stale_temp_cleanup_tolerates_locked_dir_and_preserves_other_ent
     )
     assert not stale.exists()
     assert locked.exists()
+    assert fresh.exists()
     assert unrelated.exists()
     assert plain_file.exists()
 
