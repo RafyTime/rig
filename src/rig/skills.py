@@ -1,17 +1,8 @@
 """Run the active checkout's skills engine, as the chezmoi after-hook does."""
 
 import os
-from typing import Annotated
 
-import typer
-
-from rig import chezmoi, release, tools
-from rig.report import fail
-
-app = typer.Typer(
-    help="Sync and update skills from the active Rig checkout.",
-    no_args_is_help=True,
-)
+from rig import chezmoi, tools
 
 SET_UP = "Set up Rig with `rig init` and try again."
 
@@ -42,58 +33,3 @@ def run_engine(command: str, *flags: str) -> int:
         *flags,
     ]
     return tools.exit_code(name, "uv", argv, env=environment)
-
-
-def delegate_to_engine(command: str, flags: list[str]) -> None:
-    release.notify()
-    try:
-        code = run_engine(command, *flags)
-    except (tools.DependencyError, chezmoi.ChezmoiError) as error:
-        fail(error)
-    raise typer.Exit(code)
-
-
-@app.command()
-def sync(
-    dry_run: Annotated[
-        bool,
-        typer.Option("--dry-run", help="Plan changes without downloads or writes."),
-    ] = False,
-    adopt_existing: Annotated[
-        bool,
-        typer.Option(
-            "--adopt-existing",
-            help="Adopt matching existing installs, or transfer ownership to an "
-            "identical custom skill.",
-        ),
-    ] = False,
-) -> None:
-    """Install missing selections and refresh custom skills; keep downloaded versions."""
-    flags = []
-    if dry_run:
-        flags.append("--dry-run")
-    if adopt_existing:
-        flags.append("--adopt-existing")
-    delegate_to_engine("sync", flags)
-
-
-@app.command()
-def update(
-    skills: Annotated[
-        list[str] | None,
-        typer.Argument(
-            help="Optional selected skill names to refresh (defaults to all)."
-        ),
-    ] = None,
-    dry_run: Annotated[
-        bool,
-        typer.Option(
-            "--dry-run", help="Check upstream without modifying installed copies."
-        ),
-    ] = False,
-) -> None:
-    """Refresh selected downloaded skills from upstream."""
-    flags = ["--dry-run"] if dry_run else []
-    if skills:
-        flags.extend(["--", *skills])
-    delegate_to_engine("update", flags)

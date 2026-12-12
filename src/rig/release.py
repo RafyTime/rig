@@ -14,17 +14,14 @@ import tempfile
 import threading
 import time
 import urllib.request
-from collections.abc import Generator
-from contextlib import contextmanager
+from collections.abc import Callable, Generator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
 from typing import NamedTuple
 
-import typer
-
 from rig import tools
-from rig.report import errors
 
 # Test hooks that point rig at a fixture release service and Git repository; not
 # documented user settings. RIG_RELEASES_URL serves a GitHub-shaped latest-release
@@ -36,6 +33,8 @@ SOURCE = os.environ.get("RIG_RELEASE_SOURCE", "https://github.com/RafyTime/rig")
 # Short, so an unreachable release service barely delays the requested command.
 NOTICE_TIMEOUT = 2
 CHECK_INTERVAL = 24 * 60 * 60  # Seconds between release notice checks.
+SELF_UPDATE_TEMP_PREFIX = "rig-self-update-"
+STALE_TEMP_AGE = 60  # Seconds before a self-update temp dir is treated as stale.
 
 
 class Version(NamedTuple):
@@ -57,6 +56,42 @@ class ReleaseError(Exception):
 class Release:
     tag: str
     version: Version
+
+
+@dataclass(frozen=True)
+class ReleaseNotice:
+    """A newer stable release available for the installed CLI."""
+
+    current: Version
+    latest: Version
+
+
+@dataclass(frozen=True)
+class UpToDate:
+    """The installed CLI already matches or exceeds the latest stable release."""
+
+    current: Version
+    latest: Version
+
+
+@dataclass(frozen=True)
+class Upgraded:
+    """The installed CLI was upgraded to the latest stable release."""
+
+    current: Version
+    latest: Version
+
+
+@dataclass(frozen=True)
+class UpgradeInterrupted:
+    """The CLI upgrade was interrupted or stopped by a signal."""
+
+    current: Version
+    latest: Version
+    code: int
+
+
+type UpgradeOutcome = UpToDate | Upgraded | UpgradeInterrupted
 
 
 def installed() -> Version:
@@ -109,14 +144,20 @@ def latest_stable(timeout: float = 10) -> Release:
         ) from error
 
 
-def notify() -> None:
-    """Name a newer stable release on stderr, at most once a day, for a person.
+def check_notice() -> ReleaseNotice | None:
+    """Return a newer stable release at most once a day for an interactive user.
 
     Never stops or fails the command it runs before: an unreachable or unreadable
-    release service only delays it by the short timeout, without a message.
+    release service only delays it by the short timeout, returning None.
     """
-    if not interactive() or not claim_daily_check():
-        return
+    if not interactive():
+        return None
+    try:
+        current = installed()  # A development build has no stable version to compare.
+    except ReleaseError:
+        return None
+    if not claim_daily_check():
+        return None
     found: list[Release] = []
 
     def check() -> None:
@@ -131,17 +172,11 @@ def notify() -> None:
     worker.start()
     worker.join(NOTICE_TIMEOUT)
     if not found:
-        return
+        return None
     latest = found[0]
-    try:
-        current = installed()  # A development build has no stable version to compare.
-    except ReleaseError:
-        return
     if latest.version > current:
-        errors.print(
-            f"rig {latest.version} is available (installed: {current}). "
-            "Run `rig self update` to upgrade."
-        )
+        return ReleaseNotice(current=current, latest=latest.version)
+    return None
 
 
 def claim_daily_check() -> bool:
@@ -180,21 +215,23 @@ def interactive() -> bool:
     return sys.stdin.isatty() and sys.stderr.isatty()
 
 
-def update_cli() -> int:
+def update_cli(
+    *,
+    checking: Callable[[], AbstractContextManager[object]] = nullcontext,
+    on_upgrade: Callable[[Version, Version], None] | None = None,
+) -> UpgradeOutcome:
     """Install the latest stable release if it is newer than the running CLI."""
     current = installed()
-    with errors.status("Checking for the latest rig release..."):
+    with checking():
         latest = latest_stable()
     if latest.version <= current:
-        typer.echo(
-            f"rig {current} is up to date (latest stable release: {latest.version})."
-        )
-        return 0
-    errors.print(f"Upgrading rig {current} to {latest.version}...")
+        return UpToDate(current=current, latest=latest.version)
+    if on_upgrade is not None:
+        on_upgrade(current, latest.version)
     code = upgrade(latest)
     if code == 0:
-        typer.echo(f"Upgraded rig {current} to {latest.version}.")
-    return code
+        return Upgraded(current=current, latest=latest.version)
+    return UpgradeInterrupted(current=current, latest=latest.version, code=code)
 
 
 def install_command(release: Release, uv: str = "uv") -> list[str]:
@@ -208,6 +245,27 @@ class _Interrupted(Exception):
         self.code = code
 
 
+def cleanup_stale_temp_dirs() -> None:
+    """Best-effort removal of leftover Windows self-update temp directories."""
+    root = Path(tempfile.gettempdir())
+    cutoff = time.time() - STALE_TEMP_AGE
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.name.startswith(SELF_UPDATE_TEMP_PREFIX):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            if entry.stat().st_mtime >= cutoff:
+                continue
+        except OSError:
+            continue
+        shutil.rmtree(entry, ignore_errors=True)
+
+
 def upgrade(release: Release) -> int:
     """Have uv replace the installed CLI with `release`, streaming uv's output.
 
@@ -216,6 +274,8 @@ def upgrade(release: Release) -> int:
     """
     uv = tools.find(None, "uv", purpose=f"to install rig {release.version}")
     command = install_command(release, uv)
+    if sys.platform == "win32":
+        cleanup_stale_temp_dirs()
     try:
         with running_files_moved_aside(release):
             result = tools.run(None, "uv", command)
@@ -273,7 +333,7 @@ def running_files_moved_aside(release: Release) -> Generator[None]:
 
     try:
         # Left behind: the moved files stay in use until this process exits.
-        folder = Path(tempfile.mkdtemp(prefix="rig-self-update-"))
+        folder = Path(tempfile.mkdtemp(prefix=SELF_UPDATE_TEMP_PREFIX))
         for index, original in enumerate(files):
             aside = folder / f"{index}-{original.name}"
             original.replace(aside)
