@@ -4,12 +4,17 @@ import hashlib
 import json
 import os
 import shutil
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
-from test_cli import fake_tool, rig
+from helpers import (
+    RECORDING_SKILLS_ENGINE,
+    REPO,
+    fake_python_tool,
+    fake_tool,
+    git,
+    rig,
+)
 
 # Answers `dump-config` and `git` from an optional existing checkout and logs
 # every call, so tests can observe what rig asked chezmoi to do.
@@ -48,15 +53,7 @@ elif sys.argv[1] == "git":
 
 
 def fake_chezmoi(directory: Path, name: str = "chezmoi") -> None:
-    script = directory / "fake_chezmoi.py"
-    script.write_text(FAKE_CHEZMOI)
-    if os.name == "nt":
-        launcher = f'@"{sys.executable}" "{script}" %*\n'
-        (directory / f"{name}.cmd").write_text(launcher)
-    else:
-        launcher = directory / name
-        launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
-        launcher.chmod(0o755)
+    fake_python_tool(directory, name, FAKE_CHEZMOI)
 
 
 @pytest.fixture
@@ -295,16 +292,6 @@ def test_init_without_chezmoi_or_its_release_explains_how_to_recover(
     assert "Traceback" not in result.stderr
 
 
-REPO = Path(__file__).parents[1]
-RECORDING_SKILLS_ENGINE = """\
-import sys
-from pathlib import Path
-
-with Path(__file__).with_name("sync-calls.log").open("a") as log:
-    print(sys.argv[1:], file=log)
-"""
-
-
 # CI provisions all three, so a missing one fails there instead of skipping.
 @pytest.mark.skipif(
     not (
@@ -333,13 +320,9 @@ def test_fresh_device_installs_chezmoi_then_previews_before_applying(tmp_path: P
     shutil.copytree(REPO / "home/.chezmoiscripts", source / "home/.chezmoiscripts")
     (source / "agents/skills.py").write_text(RECORDING_SKILLS_ENGINE)
     (source / "home/dot_example").write_text("configuration")
-    git = ["git", "-c", "user.name=Rig Test", "-c", "user.email=rig@example.invalid"]
-    for command in (
-        ["init", "--quiet"],
-        ["add", "."],
-        ["commit", "--quiet", "-m", "Rig"],
-    ):
-        subprocess.run([*git, *command], cwd=source, check=True, capture_output=True)
+    git("init", "--quiet", cwd=source)
+    git("add", ".", cwd=source)
+    git("commit", "--quiet", "-m", "Rig", cwd=source)
 
     home, elsewhere = tmp_path / "home", tmp_path / "cwd"
     home.mkdir()

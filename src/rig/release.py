@@ -26,10 +26,8 @@ from rig import tools
 # Test hooks that point rig at a fixture release service and Git repository; not
 # documented user settings. RIG_RELEASES_URL serves a GitHub-shaped latest-release
 # response, and RIG_RELEASE_SOURCE is the Git URL its tags are installed from.
-RELEASES_URL = os.environ.get(
-    "RIG_RELEASES_URL", "https://api.github.com/repos/RafyTime/rig/releases/latest"
-)
-SOURCE = os.environ.get("RIG_RELEASE_SOURCE", "https://github.com/RafyTime/rig")
+DEFAULT_RELEASES_URL = "https://api.github.com/repos/RafyTime/rig/releases/latest"
+DEFAULT_SOURCE = "https://github.com/RafyTime/rig"
 # Short, so an unreachable release service barely delays the requested command.
 NOTICE_TIMEOUT = 2
 CHECK_INTERVAL = 24 * 60 * 60  # Seconds between release notice checks.
@@ -94,6 +92,14 @@ class UpgradeInterrupted:
 type UpgradeOutcome = UpToDate | Upgraded | UpgradeInterrupted
 
 
+def releases_url() -> str:
+    return os.environ.get("RIG_RELEASES_URL", DEFAULT_RELEASES_URL)
+
+
+def release_source() -> str:
+    return os.environ.get("RIG_RELEASE_SOURCE", DEFAULT_SOURCE)
+
+
 def installed() -> Version:
     """The version of the running rig CLI."""
     # Search only directories: on Windows, sys.path includes the running rig.exe
@@ -104,10 +110,11 @@ def installed() -> Version:
         rig = next(iter(metadata.distributions(name="rig", path=directories)))
         return parse(rig.version)
     except (StopIteration, ValueError) as error:
+        source = release_source()
         raise ReleaseError(
             "rig cannot tell which stable release is installed"
             f"{f' ({error})' if str(error) else ''}. Install a release tag with "
-            f"`uv tool install --force git+{SOURCE}@<tag>`."
+            f"`uv tool install --force git+{source}@<tag>`."
         ) from error
 
 
@@ -124,23 +131,25 @@ def latest_stable(timeout: float = 10) -> Release:
     Raises ReleaseError if the service is unreachable or its answer is not a
     stable tag, so callers decide whether that stops them.
     """
+    url = releases_url()
+    source = release_source()
     try:
         request = urllib.request.Request(
-            RELEASES_URL, headers={"Accept": "application/vnd.github+json"}
+            url, headers={"Accept": "application/vnd.github+json"}
         )
         with urllib.request.urlopen(request, timeout=timeout) as response:
             tag = json.load(response)["tag_name"]
         return Release(tag, parse(tag))
     except (OSError, http.client.HTTPException) as error:
         raise ReleaseError(
-            f"rig could not reach the release service at {RELEASES_URL} ({error}). "
+            f"rig could not reach the release service at {url} ({error}). "
             "Check your connection and try again."
         ) from error
     except (ValueError, KeyError, TypeError) as error:
         raise ReleaseError(
-            f"rig could not read the latest release from {RELEASES_URL} ({error!r}). "
-            f"Try again later, or install a tag from {SOURCE}/releases with "
-            f"`uv tool install git+{SOURCE}@<tag>`."
+            f"rig could not read the latest release from {url} ({error!r}). "
+            f"Try again later, or install a tag from {source}/releases with "
+            f"`uv tool install git+{source}@<tag>`."
         ) from error
 
 
@@ -235,7 +244,7 @@ def update_cli(
 
 
 def install_command(release: Release, uv: str = "uv") -> list[str]:
-    return [uv, "tool", "install", "--force", f"git+{SOURCE}@{release.tag}"]
+    return [uv, "tool", "install", "--force", f"git+{release_source()}@{release.tag}"]
 
 
 class _Interrupted(Exception):

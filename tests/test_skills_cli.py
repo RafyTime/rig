@@ -7,26 +7,19 @@ commands reach the active checkout's engine and keep its behavior.
 import json
 import os
 import shutil
-import sys
 from pathlib import Path
 
 import pytest
-from test_cli import REPO, fake_tool, needs_chezmoi_and_uv, rig
-
-# Stands in for `bunx skills@latest add <source> --skill <names...> ...`: copies
-# each requested skill from the test's upstream folder and logs the request.
-FAKE_BUNX = """\
-import json, shutil, sys
-from pathlib import Path
-
-args = sys.argv[1:]
-names = args[args.index("--skill") + 1 : args.index("--agent")]
-upstream = Path(__file__).parent / "upstream"
-with (Path(__file__).parent / "downloads.log").open("a") as log:
-    print(json.dumps(names), file=log)
-for name in names:
-    shutil.copytree(upstream / name, Path.cwd() / ".agents/skills" / name)
-"""
+from helpers import (
+    REPO,
+    fake_bunx,
+    fake_python_tool,
+    fake_tool,
+    needs_chezmoi_and_uv,
+    read_downloads,
+    rig,
+    write_upstream_skill,
+)
 
 
 class Device:
@@ -43,17 +36,7 @@ class Device:
                 {"sourceDir": str(self.checkout), "workingTree": str(self.checkout)}
             )
         )
-        (self.tools / "fake_bunx.py").write_text(FAKE_BUNX)
-        if os.name == "nt":
-            (self.tools / "bunx.cmd").write_text(
-                f'@"{sys.executable}" "%~dp0fake_bunx.py" %*\n'
-            )
-        else:
-            bunx = self.tools / "bunx"
-            bunx.write_text(
-                f'#!/bin/sh\nexec "{sys.executable}" "$(dirname "$0")/fake_bunx.py" "$@"\n'
-            )
-            bunx.chmod(0o755)
+        fake_bunx(self.tools)
         self.env = {
             key: value
             for key, value in os.environ.items()
@@ -82,8 +65,7 @@ class Device:
         (self.checkout / "agents/skills.json").write_text(json.dumps(manifest))
 
     def upstream(self, name: str, content: str) -> None:
-        skill = self.make(self.tools / "upstream" / name)
-        (skill / "SKILL.md").write_text(content)
+        write_upstream_skill(self.tools, name, content)
 
     def custom(self, name: str, content: str) -> None:
         skill = self.make(self.checkout / "agents/skills" / name)
@@ -94,12 +76,7 @@ class Device:
         return skill.read_text() if skill.exists() else None
 
     def downloads(self) -> list[list[str]]:
-        log = self.tools / "downloads.log"
-        return (
-            [json.loads(line) for line in log.read_text().splitlines()]
-            if (log.exists())
-            else []
-        )
+        return read_downloads(self.tools)
 
     def rig(self, *args: str):
         return rig("skills", *args, cwd=self.cwd, env=self.env)
@@ -307,14 +284,11 @@ def test_unreadable_checkout_paths_stop_with_recovery_step(tmp_path: Path):
 
 
 def test_invalid_utf8_chezmoi_output_stops_with_recovery_step(tmp_path: Path):
-    script = tmp_path / "bad_chezmoi.py"
-    script.write_text("import sys\nsys.stdout.buffer.write(b'\\xff\\xfe')\n")
-    if os.name == "nt":
-        (tmp_path / "chezmoi.cmd").write_text(f'@"{sys.executable}" "{script}" %*\n')
-    else:
-        launcher = tmp_path / "chezmoi"
-        launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
-        launcher.chmod(0o755)
+    fake_python_tool(
+        tmp_path,
+        "chezmoi",
+        "import sys\nsys.stdout.buffer.write(b'\\xff\\xfe')\n",
+    )
     fake_tool(tmp_path, "uv")
 
     result = rig("skills", "sync", env=dict(os.environ, PATH=str(tmp_path)))
@@ -334,27 +308,22 @@ def test_skills_resolves_working_tree_and_dest_dir_from_chezmoi_config(tmp_path:
     engine = checkout / "agents" / "skills.py"
     engine.write_text("# stub engine\n")
 
-    chezmoi_script = tools / "fake_chezmoi.py"
-    chezmoi_script.write_text(
+    fake_python_tool(
+        tools,
+        "chezmoi",
         "import json, os, sys\n"
         'if sys.argv[1:] != ["dump-config", "--format", "json"]:\n'
         '    sys.exit(f"unexpected args: {sys.argv[1:]}")\n'
-        'print(json.dumps({"workingTree": os.environ["FAKE_TREE"], "destDir": os.environ["FAKE_DEST"]}))\n'
+        'print(json.dumps({"workingTree": os.environ["FAKE_TREE"], "destDir": os.environ["FAKE_DEST"]}))\n',
     )
     uv_log = tmp_path / "uv.json"
-    uv_script = tools / "fake_uv.py"
-    uv_script.write_text(
+    fake_python_tool(
+        tools,
+        "uv",
         "import json, os, sys\n"
         'with open(os.environ["FAKE_UV_LOG"], "w") as handle:\n'
-        "    json.dump(sys.argv[1:], handle)\n"
+        "    json.dump(sys.argv[1:], handle)\n",
     )
-    for name, script in (("chezmoi", chezmoi_script), ("uv", uv_script)):
-        if os.name == "nt":
-            (tools / f"{name}.cmd").write_text(f'@"{sys.executable}" "{script}" %*\n')
-        else:
-            launcher = tools / name
-            launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
-            launcher.chmod(0o755)
 
     result = rig(
         "skills",

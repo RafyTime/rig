@@ -1,6 +1,5 @@
 """Upgrade the installed CLI through `rig self update`."""
 
-import json
 import os
 import shutil
 import subprocess
@@ -11,7 +10,14 @@ from importlib.metadata import version
 from pathlib import Path
 
 import pytest
-from test_cli import REPO, fake_tool, rig
+from helpers import (
+    REPO,
+    development_build,
+    fake_tool,
+    git,
+    publish_release,
+    rig,
+)
 
 from rig import release as rig_release
 from rig import tools
@@ -31,15 +37,51 @@ def device(tmp_path: Path, latest: Path):
     )
 
 
-def publish(latest: Path, tag: str) -> None:
-    """Serve `tag` as the latest stable release, shaped like GitHub's API."""
-    latest.write_text(json.dumps({"tag_name": tag}))
+def test_release_env_hooks_are_read_at_call_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    first = tmp_path / "first.json"
+    second = tmp_path / "second.json"
+    publish_release(first, "v1.2.3")
+    publish_release(second, "v4.5.6")
+
+    monkeypatch.setenv("RIG_RELEASES_URL", first.as_uri())
+    monkeypatch.setenv("RIG_RELEASE_SOURCE", "https://example.invalid/rig-one")
+    release_one = rig_release.latest_stable()
+    assert release_one == rig_release.Release("v1.2.3", rig_release.Version(1, 2, 3))
+    assert rig_release.install_command(release_one) == [
+        "uv",
+        "tool",
+        "install",
+        "--force",
+        "git+https://example.invalid/rig-one@v1.2.3",
+    ]
+
+    monkeypatch.setenv("RIG_RELEASES_URL", second.as_uri())
+    monkeypatch.setenv("RIG_RELEASE_SOURCE", "https://example.invalid/rig-two")
+    release_two = rig_release.latest_stable()
+    assert release_two == rig_release.Release("v4.5.6", rig_release.Version(4, 5, 6))
+    assert rig_release.install_command(release_two) == [
+        "uv",
+        "tool",
+        "install",
+        "--force",
+        "git+https://example.invalid/rig-two@v4.5.6",
+    ]
+
+    bad = tmp_path / "bad.json"
+    bad.write_text("{}")
+    monkeypatch.setenv("RIG_RELEASES_URL", bad.as_uri())
+    with pytest.raises(rig_release.ReleaseError) as error:
+        rig_release.latest_stable()
+    assert bad.as_uri() in str(error.value)
+    assert "https://example.invalid/rig-two" in str(error.value)
 
 
 def test_newer_release_is_installed_by_uv_without_touching_the_checkout(
     device: dict[str, str], latest: Path
 ):
-    publish(latest, "v99.0.0")
+    publish_release(latest, "v99.0.0")
 
     result = rig("self", "update", env=device)
 
@@ -57,7 +99,7 @@ def test_newer_release_is_installed_by_uv_without_touching_the_checkout(
 def test_current_cli_reports_up_to_date_without_installing(
     device: dict[str, str], latest: Path, tag: str
 ):
-    publish(latest, tag)
+    publish_release(latest, tag)
 
     result = rig("self", "update", env=device)
 
@@ -65,15 +107,6 @@ def test_current_cli_reports_up_to_date_without_installing(
     assert result.stdout.strip() == (
         f"rig {version('rig')} is up to date (latest stable release: {tag[1:]})."
     )
-
-
-def development_build(tmp_path: Path, env: dict[str, str]) -> dict[str, str]:
-    """`env` with rig reporting a version that is not a stable release."""
-    # Python finds PYTHONPATH's metadata before the installed rig's.
-    metadata = tmp_path / "dev" / "rig-0.3.0.dev1.dist-info"
-    metadata.mkdir(parents=True)
-    (metadata / "METADATA").write_text("Name: rig\nVersion: 0.3.0.dev1\n")
-    return dict(env, PYTHONPATH=str(metadata.parent))
 
 
 def assert_fails_with(result, *hints: str) -> None:
@@ -113,7 +146,7 @@ def test_unreadable_latest_release_stops_with_manual_install_step(
 def test_development_build_stops_with_install_step(
     tmp_path: Path, device: dict[str, str], latest: Path
 ):
-    publish(latest, "v99.0.0")
+    publish_release(latest, "v99.0.0")
 
     result = rig("self", "update", env=development_build(tmp_path, device))
 
@@ -128,7 +161,7 @@ def test_development_build_stops_with_install_step(
 def test_missing_uv_stops_with_install_step(
     tmp_path: Path, device: dict[str, str], latest: Path
 ):
-    publish(latest, "v99.0.0")
+    publish_release(latest, "v99.0.0")
     no_uv = tmp_path / "no-uv"
     no_uv.mkdir()
 
@@ -142,7 +175,7 @@ def test_missing_uv_stops_with_install_step(
 def test_uv_that_cannot_start_stops_with_install_step(
     tmp_path: Path, device: dict[str, str], latest: Path
 ):
-    publish(latest, "v99.0.0")
+    publish_release(latest, "v99.0.0")
     broken_dir = tmp_path / "broken-uv"
     broken_dir.mkdir()
     broken = broken_dir / ("uv.exe" if os.name == "nt" else "uv")
@@ -163,7 +196,7 @@ def test_uv_that_cannot_start_stops_with_install_step(
 def test_uv_killed_by_signal_reports_shell_status(
     tmp_path: Path, device: dict[str, str], latest: Path
 ):
-    publish(latest, "v99.0.0")
+    publish_release(latest, "v99.0.0")
     signal_dir = tmp_path / "signal-uv"
     signal_dir.mkdir()
     uv = signal_dir / "uv"
@@ -238,7 +271,7 @@ def stale_temp_layout(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path]:
 def test_windows_self_update_prunes_stale_temp_dirs_and_ignores_locked_ones(
     tmp_path: Path, device: dict[str, str], latest: Path
 ):
-    publish(latest, "v99.0.0")
+    publish_release(latest, "v99.0.0")
     temp_root, stale, locked, fresh, unrelated = stale_temp_layout(tmp_path)
 
     with (locked / "0-rig.exe").open("rb"):
@@ -294,7 +327,7 @@ def test_windows_stale_temp_cleanup_tolerates_locked_dir_and_preserves_other_ent
 def test_failed_install_keeps_uv_output_and_names_the_manual_command(
     device: dict[str, str], latest: Path
 ):
-    publish(latest, "v99.0.0")
+    publish_release(latest, "v99.0.0")
     fake_tool(Path(device["PATH"]), "uv", exit_code=2)
 
     result = rig("self", "update", env=device)
@@ -345,8 +378,7 @@ def test_installed_tagged_build_upgrades_itself_to_a_newer_tag(tmp_path: Path):
         REPO / "src", source / "src", ignore=shutil.ignore_patterns("__pycache__")
     )
     shutil.copy2(REPO / "pyproject.toml", source)
-    git = ["git", "-c", "user.name=Rig Test", "-c", "user.email=rig@example.invalid"]
-    run(*git, "init", "--quiet")
+    git("init", "--quiet", cwd=source)
     for release in (old, new):
         pyproject = source / "pyproject.toml"
         pyproject.write_text(
@@ -354,13 +386,13 @@ def test_installed_tagged_build_upgrades_itself_to_a_newer_tag(tmp_path: Path):
                 f'version = "{old}"', f'version = "{release}"'
             )
         )
-        run(*git, "add", ".")
-        run(*git, "commit", "--quiet", "--allow-empty", "--message", release)
-        run(*git, "tag", f"v{release}")
+        git("add", ".", cwd=source)
+        git("commit", "--quiet", "--allow-empty", "--message", release, cwd=source)
+        git("tag", f"v{release}", cwd=source)
     run("uv", "tool", "install", f"git+{source.as_uri()}@v{old}", cwd=tmp_path)
     installed = shutil.which("rig", path=str(bin_dir))
     assert installed
-    publish(latest, f"v{new}")
+    publish_release(latest, f"v{new}")
 
     upgraded = run(installed, "self", "update", cwd=tmp_path)
 
