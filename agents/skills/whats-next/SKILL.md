@@ -70,6 +70,16 @@ edits. Explain blockers or overlap that affect the combination. Discover availab
 models and options before previewing exact settings. Resolve missing choices with
 the user or propose available defaults for approval.
 
+For implementation, honor the user's `code-review` level or propose Auto,
+Light, Standard, or Deep. For critical work, consider proposing the stricter
+gate. Show the recommendation in the preview and pass approved review options in
+the launch prompt as `Review Level: <level>`. Omit the level for Auto.
+
+Propose Full Council as an opt-in when an unusually risky change merits
+independent scrutiny from every configured model at higher effort, such as a
+hard-to-reverse data migration. For Full Council, pass Deep and High effort for
+all models, or XHigh on explicit request.
+
 Preview a small table with group (reusing its letter ID), exact
 provider/model/effort, skill, and workspace, followed by each short initial prompt.
 Code work may need an isolated branch and worktree; discussion and verification
@@ -86,11 +96,12 @@ When agreed work changes a parent issue or spec's scope, absorbs other tickets, 
 alters sequence, flag the drift in the preview and ask whether to record it on the
 parent issue before launch or keep it prompt-only.
 
-For example, a bounded ticket needs only:
+For example, a bounded ticket with Light review:
 
 ```text
 Read and follow <installed skill root>/implement/SKILL.md.
 Implement <ticket URL>.
+Review Level: Light
 ```
 
 Keep prompt additions to session-local boundaries or prompt-only exceptions. For an
