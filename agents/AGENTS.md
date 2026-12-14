@@ -23,6 +23,7 @@ I wanted to share some of my preferences here so we can be more aligned as we wo
 - Follow the repo's PR title and body conventions where defined. Otherwise, use a Gitmoji, an optional scope in parentheses, and a short plain-language title.
 - Before merging an approved PR, check that the repo's default merge commit title uses `PR_TITLE`. If set, merge as-is; otherwise, tell me and offer to enable it or ask me to.
 - Include before-and-after evidence in the PR. Rerun the same reproduction for bugs, use screenshots for visual changes, and record motion or timing. For performance changes, report base and branch measurements under the same workload. State what you couldn't verify.
+- Upload public-repo PR visuals as `.webp` or `.gif` (`<repo>-<YYYYMMDD>-<slug>.<ext>`) to `RafyTime/pr-media` release `YYYY-MM` via `gh release upload` (create the tag if missing). Verify each download URL returns HTTP `200` with non-zero size before embedding `![alt](url)`. For private repos or failed uploads, keep text/local evidence and state media was not uploaded.
 - Watch PRs you open until the latest pushed commit is mergeable or you need my input. Address CI failures and actionable code review feedback. After pushing a fix, reply in the review thread with what changed and the commit, then resolve it. Leave threads that need a decision open.
 
 ## Reporting Back
