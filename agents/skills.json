@@ -4,6 +4,7 @@
     {
       "source": "./agents/skills",
       "skills": [
+        "code-review",
         "pwa-audit",
         "repo-review",
         "unslop",
@@ -14,7 +15,6 @@
       "source": "mattpocock/skills",
       "skills": [
         "ask-matt",
-        "code-review",
         "codebase-design",
         "diagnosing-bugs",
         "domain-modeling",

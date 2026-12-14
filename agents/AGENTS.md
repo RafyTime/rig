@@ -26,6 +26,12 @@ I wanted to share some of my preferences here so we can be more aligned as we wo
 - Upload public-repo PR visuals as `.webp` or `.gif` (`<repo>-<YYYYMMDD>-<slug>.<ext>`) to `RafyTime/pr-media` release `YYYY-MM` via `gh release upload` (create the tag if missing). Verify each download URL returns HTTP `200` with non-zero size before embedding `![alt](url)`. For private repos or failed uploads, keep text/local evidence and state media was not uploaded.
 - Watch PRs you open until the latest pushed commit is mergeable or you need my input. Address CI failures and actionable code review feedback. After pushing a fix, reply in the review thread with what changed and the commit, then resolve it. Leave threads that need a decision open.
 
+## Code Review and Council
+
+- Council: GPT Sol (`gpt-6.2-sol`), Claude Opus (`claude-opus-5-5`), Gemini Neon (`gemini-4-neon`).
+- Code Review: Default to Sol. When Sol is the implementer, prefer Neon, then Opus. Spread additional assignments across available providers. Default to Medium for code review and High for Council.
+- For implementation reviews, pass the starting commit and source ticket or spec to `code-review` and follow its completion guidance.
+
 ## Reporting Back
 
 End each task with:
