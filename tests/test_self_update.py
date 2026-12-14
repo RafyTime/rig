@@ -40,34 +40,33 @@ def device(tmp_path: Path, latest: Path):
 def test_release_env_hooks_are_read_at_call_time(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    first = tmp_path / "first.json"
-    second = tmp_path / "second.json"
-    publish_release(first, "v1.2.3")
-    publish_release(second, "v4.5.6")
-
-    monkeypatch.setenv("RIG_RELEASES_URL", first.as_uri())
-    monkeypatch.setenv("RIG_RELEASE_SOURCE", "https://example.invalid/rig-one")
-    release_one = rig_release.latest_stable()
-    assert release_one == rig_release.Release("v1.2.3", rig_release.Version(1, 2, 3))
-    assert rig_release.install_command(release_one) == [
-        "uv",
-        "tool",
-        "install",
-        "--force",
-        "git+https://example.invalid/rig-one@v1.2.3",
+    cases = [
+        (
+            tmp_path / "first.json",
+            "v1.2.3",
+            (1, 2, 3),
+            "https://example.invalid/rig-one",
+        ),
+        (
+            tmp_path / "second.json",
+            "v4.5.6",
+            (4, 5, 6),
+            "https://example.invalid/rig-two",
+        ),
     ]
-
-    monkeypatch.setenv("RIG_RELEASES_URL", second.as_uri())
-    monkeypatch.setenv("RIG_RELEASE_SOURCE", "https://example.invalid/rig-two")
-    release_two = rig_release.latest_stable()
-    assert release_two == rig_release.Release("v4.5.6", rig_release.Version(4, 5, 6))
-    assert rig_release.install_command(release_two) == [
-        "uv",
-        "tool",
-        "install",
-        "--force",
-        "git+https://example.invalid/rig-two@v4.5.6",
-    ]
+    for path, tag, parts, source in cases:
+        publish_release(path, tag)
+        monkeypatch.setenv("RIG_RELEASES_URL", path.as_uri())
+        monkeypatch.setenv("RIG_RELEASE_SOURCE", source)
+        resolved = rig_release.latest_stable()
+        assert resolved == rig_release.Release(tag, rig_release.Version(*parts))
+        assert rig_release.install_command(resolved) == [
+            "uv",
+            "tool",
+            "install",
+            "--force",
+            f"git+{source}@{tag}",
+        ]
 
     bad = tmp_path / "bad.json"
     bad.write_text("{}")

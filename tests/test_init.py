@@ -52,17 +52,13 @@ elif sys.argv[1] == "git":
 """
 
 
-def fake_chezmoi(directory: Path, name: str = "chezmoi") -> None:
-    fake_python_tool(directory, name, FAKE_CHEZMOI)
-
-
 @pytest.fixture
 def device(tmp_path: Path):
     """An isolated home with a fake chezmoi on PATH and no existing checkout."""
     tools, home = tmp_path / "bin", tmp_path / "home"
     tools.mkdir()
     home.mkdir()
-    fake_chezmoi(tools)
+    fake_python_tool(tools, "chezmoi", FAKE_CHEZMOI)
     environment = dict(
         os.environ,
         PATH=str(tools),

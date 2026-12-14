@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -11,8 +12,8 @@ import pytest
 
 REPO = Path(__file__).parents[1]
 
-# Typer and Rich force color when these are set, as on GitHub Actions. Callers
-# that opt in get color; the tests check rig's default redirected output.
+# Typer and Rich force color when these are set, as on GitHub Actions.
+# Strip them so tests always check rig's plain redirected output.
 COLOR_OVERRIDES = {"FORCE_COLOR", "PY_COLORS", "GITHUB_ACTIONS"}
 
 # CI provisions both tools, so a missing one fails there instead of skipping.
@@ -113,7 +114,10 @@ def fake_python_tool(directory: Path, name: str, source: str) -> None:
         directory,
         name,
         windows=f'@"{sys.executable}" "{script}" %*\n',
-        posix=f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n',
+        posix=(
+            "#!/bin/sh\n"
+            f'exec {shlex.quote(sys.executable)} {shlex.quote(str(script))} "$@"\n'
+        ),
     )
 
 
