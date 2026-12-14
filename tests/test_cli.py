@@ -4,33 +4,18 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 import tomllib
 from pathlib import Path
 
 import pytest
-
-# Typer and Rich force color when these are set, as on GitHub Actions. Callers
-# that opt in get color; the tests check rig's default redirected output.
-COLOR_OVERRIDES = {"FORCE_COLOR", "PY_COLORS", "GITHUB_ACTIONS"}
-
-
-def rig(*args: str, cwd: Path | None = None, env: dict[str, str] | None = None):
-    environment = {
-        key: value
-        for key, value in (os.environ if env is None else env).items()
-        if key not in COLOR_OVERRIDES
-    }
-    return subprocess.run(
-        [sys.executable, "-m", "rig", *args],
-        cwd=cwd,
-        env=environment,
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=60,
-        check=False,
-    )
+from helpers import (
+    RECORDING_SKILLS_ENGINE,
+    REPO,
+    fake_tool,
+    git,
+    needs_chezmoi_and_uv,
+    rig,
+)
 
 
 def test_version_names_the_installed_cli():
@@ -44,18 +29,6 @@ def test_help_lists_dotfile_commands():
     assert result.returncode == 0, result.stderr
     assert "diff" in result.stdout and "apply" in result.stdout
     assert "\x1b[" not in result.stdout
-
-
-def fake_tool(directory: Path, name: str, exit_code: int = 0) -> None:
-    """Install a stand-in that echoes its arguments and exits with a known code."""
-    if os.name == "nt":
-        # write_text already turns \n into CRLF on Windows.
-        script = f"@echo {name} %*\n@exit /b {exit_code}\n"
-        (directory / f"{name}.cmd").write_text(script)
-    else:
-        path = directory / name
-        path.write_text(f'#!/bin/sh\necho {name} "$@"\nexit {exit_code}\n')
-        path.chmod(0o755)
 
 
 @pytest.mark.parametrize(
@@ -161,24 +134,6 @@ def test_chezmoi_that_cannot_start_stops_with_plain_recovery_step(tmp_path: Path
     assert "Traceback" not in result.stderr
 
 
-REPO = Path(__file__).parents[1]
-
-# CI provisions both tools, so a missing one fails there instead of skipping.
-needs_chezmoi_and_uv = pytest.mark.skipif(
-    not (os.environ.get("CI") or (shutil.which("chezmoi") and shutil.which("uv"))),
-    reason="chezmoi and uv required",
-)
-
-RECORDING_SKILLS_ENGINE = """\
-import json
-import sys
-from pathlib import Path
-
-with Path(__file__).with_name("sync-calls.log").open("a") as log:
-    print(json.dumps(sys.argv[1:]), file=log)
-"""
-
-
 @needs_chezmoi_and_uv
 def test_diff_previews_and_each_apply_syncs_skills_once_from_outside_checkout(
     tmp_path: Path,
@@ -264,11 +219,10 @@ def test_uv_installs_the_cli_from_a_tagged_git_revision(tmp_path: Path):
         assert result.returncode == 0, result.stdout + result.stderr
         return result
 
-    git = ["git", "-c", "user.name=Rig Test", "-c", "user.email=rig@example.invalid"]
-    run(*git, "init", "--quiet")
-    run(*git, "add", ".")
-    run(*git, "commit", "--quiet", "--message", "Release")
-    run(*git, "tag", tag)
+    git("init", "--quiet", cwd=source)
+    git("add", ".", cwd=source)
+    git("commit", "--quiet", "--message", "Release", cwd=source)
+    git("tag", tag, cwd=source)
     run("uv", "tool", "install", f"rig @ git+{source.as_uri()}@{tag}", cwd=tmp_path)
 
     executable = shutil.which("rig", path=str(tmp_path / "bin"))

@@ -3,53 +3,17 @@
 import json
 import os
 import shutil
-import subprocess
-import sys
 from pathlib import Path
 
-from test_cli import REPO, needs_chezmoi_and_uv, rig
-
-# Stands in for `bunx skills@latest add <source> --skill <names>...`: it stages
-# the current upstream text for each requested skill and logs the download.
-FAKE_DOWNLOAD = """\
-import sys
-from pathlib import Path
-
-here = Path(__file__).parent
-names = sys.argv[sys.argv.index("--skill") + 1 : sys.argv.index("--agent")]
-for name in names:
-    skill = Path(".agents/skills", name)
-    skill.mkdir(parents=True)
-    (skill / "SKILL.md").write_text((here / "upstream.txt").read_text())
-with (here / "downloads.log").open("a") as log:
-    print(*names, file=log)
-"""
-
-
-def fake_bunx(directory: Path) -> None:
-    script = directory / "fake_download.py"
-    script.write_text(FAKE_DOWNLOAD)
-    if os.name == "nt":
-        (directory / "bunx.cmd").write_text(f'@"{sys.executable}" "{script}" %*\n')
-    else:
-        bunx = directory / "bunx"
-        bunx.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
-        bunx.chmod(0o755)
-
-
-def git(*args: str, cwd: Path) -> str:
-    result = subprocess.run(
-        ["git", "-c", "user.name=Rig Test", "-c", "user.email=rig@example.invalid"]
-        + list(args),
-        cwd=cwd,
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=60,
-        check=False,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    return result.stdout.strip()
+from helpers import (
+    REPO,
+    fake_bunx,
+    git,
+    needs_chezmoi_and_uv,
+    read_downloads,
+    rig,
+    write_upstream_skill,
+)
 
 
 def publish(upstream: Path, configuration: str) -> str:
@@ -83,8 +47,7 @@ def test_update_pulls_then_applies_and_syncs_without_refreshing_downloads(
         json.dumps({"sourceDir": str(checkout), "workingTree": str(checkout)})
     )
     fake_bunx(tools)
-    (tools / "upstream.txt").write_text("downloaded v1")
-    downloads = tools / "downloads.log"
+    write_upstream_skill(tools, "one", "downloaded v1")
     installed = home / ".agents/skills/one/SKILL.md"
     environment = {
         key: value for key, value in os.environ.items() if not key.startswith("XDG_")
@@ -100,9 +63,9 @@ def test_update_pulls_then_applies_and_syncs_without_refreshing_downloads(
 
     assert applied.returncode == 0, applied.stdout + applied.stderr
     assert installed.read_text() == "downloaded v1"
-    assert downloads.read_text().split() == ["one"]
+    assert read_downloads(tools) == [["one"]]
 
-    (tools / "upstream.txt").write_text("downloaded v2")
+    write_upstream_skill(tools, "one", "downloaded v2")
     head = publish(upstream, "pulled only")
 
     pulled = rig("update", "--no-apply", cwd=elsewhere, env=environment)
@@ -121,4 +84,4 @@ def test_update_pulls_then_applies_and_syncs_without_refreshing_downloads(
     assert (home / ".example").read_text() == "pulled and applied"
     assert updated.stdout.count("Skills sync") == 1
     assert installed.read_text() == "downloaded v1"
-    assert downloads.read_text().split() == ["one"]
+    assert read_downloads(tools) == [["one"]]

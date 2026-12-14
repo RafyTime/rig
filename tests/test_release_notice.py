@@ -11,8 +11,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 import pytest
-from test_cli import fake_tool, rig
-from test_self_update import development_build, publish
+from helpers import development_build, fake_tool, publish_release, rig
 
 NOTICE = "Run `rig self update` to upgrade."
 
@@ -39,7 +38,7 @@ def device(tmp_path: Path, latest: Path) -> dict[str, str]:
 def test_interactive_run_names_newer_release_and_still_runs_the_command(
     device: dict[str, str], latest: Path
 ):
-    publish(latest, "v99.0.0")
+    publish_release(latest, "v99.0.0")
 
     result = rig("diff", env=device)
 
@@ -58,9 +57,9 @@ def last_check(device: dict[str, str]) -> Path:
 def test_release_service_is_asked_at_most_once_a_day(
     device: dict[str, str], latest: Path
 ):
-    publish(latest, "v99.0.0")
+    publish_release(latest, "v99.0.0")
     assert NOTICE in rig("diff", env=device).stderr
-    publish(latest, "v100.0.0")
+    publish_release(latest, "v100.0.0")
 
     same_day = rig("apply", env=device)
 
@@ -78,7 +77,7 @@ def test_release_service_is_asked_at_most_once_a_day(
 def test_no_notice_unless_a_newer_stable_release_exists(
     device: dict[str, str], latest: Path, tag: str
 ):
-    publish(latest, tag)
+    publish_release(latest, tag)
 
     result = rig("diff", env=device)
 
@@ -87,7 +86,7 @@ def test_no_notice_unless_a_newer_stable_release_exists(
 
 
 def test_noninteractive_run_never_checks(device: dict[str, str], latest: Path):
-    publish(latest, "v99.0.0")
+    publish_release(latest, "v99.0.0")
     # Output is captured, so without the override stderr is not a terminal.
     scripted = {key: value for key, value in device.items() if key != "TTY_INTERACTIVE"}
 
@@ -202,7 +201,7 @@ def test_unresponsive_release_service_delays_the_command_by_the_timeout_at_most(
 def test_help_version_and_self_update_skip_the_notice(
     device: dict[str, str], latest: Path, command: list[str]
 ):
-    publish(latest, "v99.0.0")
+    publish_release(latest, "v99.0.0")
 
     result = rig(*command, env=device)
 
