@@ -23,18 +23,25 @@ and reasonable PR scope; include decisions, prototypes, and human verification
 when they are the next useful activity. Specification readiness does not clear
 open blockers. A blocked implementation may still allow a clearly scoped discussion.
 
-Arrange groups into numbered steps. Within each step use a compact table:
+Check for issues awaiting triage using the repo's triage convention (`needs-triage`
+by default, or unlabeled issues when no triage label convention exists). Keep them
+out of the work groups; when any exist, lead the response with a single bold line
+such as `**📥 There are <N> issues awaiting triage**` (omit it when zero) so the
+user can also choose to launch a `triage` thread.
+
+Arrange groups into numbered steps and assign each group a sequential letter ID
+across steps (`A — Short label`, `B — Short label`, …). Within each step use a
+compact table:
 
 | Group | Outcome | Tickets | Suggested skill |
 | --- | --- | --- | --- |
 
 Link ticket references. Groups within a step can proceed together within stated
-ownership boundaries. Name each later group's actual prerequisites; it need not
-wait for unrelated earlier groups. Distinguish tracker dependencies from suggested
-sequencing to avoid code overlap. When overlap is unknown, make concurrency
-conditional on checking it rather than recommending an unconditional parallel run.
-End with a brief first recommendation and wait
-for selection.
+ownership boundaries. Name each later group's actual prerequisites by letter ID;
+it need not wait for unrelated earlier groups. Distinguish tracker dependencies
+from suggested sequencing to avoid code overlap. When overlap is unknown, make
+concurrency conditional on checking it rather than recommending an unconditional
+parallel run. End with a brief first recommendation and wait for selection.
 
 ## 2. Prepare
 
@@ -63,16 +70,21 @@ edits. Explain blockers or overlap that affect the combination. Discover availab
 models and options before previewing exact settings. Resolve missing choices with
 the user or propose available defaults for approval.
 
-Preview a small table with group, exact provider/model/effort, skill, and workspace,
-followed by each short initial prompt. Code work may need an isolated branch and
-worktree; discussion and verification usually use an existing checkout. Opening a
-thread alone does not justify a new branch. Honor repository workspace rules.
+Preview a small table with group (reusing its letter ID), exact
+provider/model/effort, skill, and workspace, followed by each short initial prompt.
+Code work may need an isolated branch and worktree; discussion and verification
+usually use an existing checkout. Opening a thread alone does not justify a new
+branch. Honor repository workspace rules.
 
-Prompts carry skill and issue/spec references plus meaningful exceptions, including
-selected-ticket boundaries. Rely on those artifacts for acceptance criteria and
+Prompts carry skill and issue/spec references plus session-local boundaries (such as
+the selected tickets in a batch). Rely on those artifacts for acceptance criteria and
 ordinary working rules. Keep model and workspace settings in launch parameters.
 When programmatic skill expansion is unavailable, include the installed skill path
 and an instruction to read and follow it.
+
+When agreed work changes a parent issue or spec's scope, absorbs other tickets, or
+alters sequence, flag the drift in the preview and ask whether to record it on the
+parent issue before launch or keep it prompt-only.
 
 For example, a bounded ticket needs only:
 
@@ -81,19 +93,22 @@ Read and follow <installed skill root>/implement/SKILL.md.
 Implement <ticket URL>.
 ```
 
-Add only scope exceptions the artifacts do not carry. For an `implement-spec`
-batch, name the selected tickets; if launch already creates its integration branch,
-tell it to use the current branch as that integration branch. Keep verification
-equally short: "Help me verify the remaining items in <ticket URL>." Routine checks,
-commit rules, and extra reporting tasks belong to their existing instructions.
+Keep prompt additions to session-local boundaries or prompt-only exceptions. For an
+`implement-spec` batch, name the selected tickets; if launch already creates its
+integration branch, tell it to use the current branch as that integration branch.
+Keep verification equally short: "Help me verify the remaining items in <ticket URL>."
+Routine checks, commit rules, and extra reporting tasks belong to their existing
+instructions.
 
-Wait for approval of the prompts and launch settings. Incorporate edits before launch.
+Wait for approval of the prompts, launch settings, and any proposed issue updates.
+Incorporate edits before launch.
 
 ## 3. Launch
 
 Immediately recheck ticket state, blockers, and active work for the approved groups.
 If something invalidates the approved scope, return that change to the user before
-launching affected work.
+launching affected work. Apply any approved parent-issue updates before launching
+affected threads.
 
 Create separate top-level threads using the approved prompts, settings, and
 workspaces. Launch only approved groups. For T3, read [T3.md](T3.md) at this point
