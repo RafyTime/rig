@@ -75,8 +75,27 @@ PASSTHROUGH = {"allow_extra_args": True, "ignore_unknown_options": True}
 
 @app.command(context_settings=PASSTHROUGH)
 def diff(context: typer.Context) -> None:
-    """Preview pending dotfile changes without writing anything."""
-    delegate("diff", context.args)
+    """Preview pending dotfile and skill changes without writing anything."""
+    show_release_notice()
+    try:
+        executable = tools.find("diff", "chezmoi")
+        code = chezmoi.run("diff", *context.args, executable=executable)
+        if code != 0:
+            raise typer.Exit(code)
+        checkout = chezmoi.inspect("diff")
+        report = skills_engine.sync(
+            checkout.working_tree,
+            checkout.dest_dir,
+            dry_run=True,
+        )
+    except (
+        tools.DependencyError,
+        chezmoi.ChezmoiError,
+        skills_engine.SkillsError,
+    ) as error:
+        fail(error)
+    render_skills_report(report)
+    raise typer.Exit(report.exit_code)
 
 
 @app.command(context_settings=PASSTHROUGH)

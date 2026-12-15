@@ -315,6 +315,9 @@ def test_fresh_device_installs_chezmoi_then_previews_before_applying(tmp_path: P
     (source / ".chezmoiroot").write_text("home\n")
     shutil.copytree(REPO / "home/.chezmoiscripts", source / "home/.chezmoiscripts")
     (source / "agents/skills.py").write_text(RECORDING_SKILLS_ENGINE)
+    (source / "agents/skills.json").write_text(
+        json.dumps({"version": 1, "sources": []})
+    )
     (source / "home/dot_example").write_text("configuration")
     git("init", "--quiet", cwd=source)
     git("add", ".", cwd=source)
