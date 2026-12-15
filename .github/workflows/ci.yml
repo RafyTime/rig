@@ -46,8 +46,9 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           home="$RUNNER_TEMP/fresh-home" config="$RUNNER_TEMP/fresh-config"
-          mkdir -p "$home" "$config/home"
+          mkdir -p "$home" "$config/agents" "$config/home"
           echo home > "$config/.chezmoiroot"
+          echo '{"version": 1, "sources": []}' > "$config/agents/skills.json"
           echo configured > "$config/home/dot_example"
           git -C "$config" init --quiet
           git -C "$config" add .
@@ -72,8 +73,9 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $fresh = Join-Path $env:RUNNER_TEMP 'fresh-home'
           $config = Join-Path $env:RUNNER_TEMP 'fresh-config'
-          New-Item -ItemType Directory -Force $fresh, (Join-Path $config 'home') | Out-Null
+          New-Item -ItemType Directory -Force $fresh, (Join-Path $config 'agents'), (Join-Path $config 'home') | Out-Null
           Set-Content (Join-Path $config '.chezmoiroot') 'home'
+          Set-Content (Join-Path $config 'agents/skills.json') '{"version": 1, "sources": []}'
           Set-Content (Join-Path $config 'home/dot_example') 'configured'
           git -C $config init --quiet
           git -C $config add .

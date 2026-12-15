@@ -16,7 +16,7 @@ INSTALL_URL: dict[Tool, str] = {
 
 DEFAULT_PURPOSE: dict[Tool, str] = {
     "chezmoi": "to manage dotfiles",
-    "uv": "to run the skills engine",
+    "uv": "to upgrade rig",
     "bunx": "to download skills",
 }
 
