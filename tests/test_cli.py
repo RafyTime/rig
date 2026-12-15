@@ -245,6 +245,21 @@ def test_apply_passthrough_dry_run_and_override_protection(tmp_path: Path):
     assert "Skills sync plan:" in before_terminator.stdout
     assert not (home / ".agents").exists()
 
+    dest_dash = rig("apply", "-n", "--", "-D", "--", env=env)
+    assert dest_dash.returncode == 0, dest_dash.stdout + dest_dash.stderr
+    assert "Skills sync plan:" in dest_dash.stdout
+    assert not (home / ".agents").exists()
+
+    config_val = rig("apply", "--", "--dry-run", "-c", "-vn=false", env=env)
+    assert config_val.returncode == 0, config_val.stdout + config_val.stderr
+    assert "Skills sync plan:" in config_val.stdout
+    assert not (home / ".agents").exists()
+
+    optional_val = rig("apply", "--", "-Rn", env=env)
+    assert optional_val.returncode == 0, optional_val.stdout + optional_val.stderr
+    assert "Skills sync plan:" in optional_val.stdout
+    assert not (home / ".agents").exists()
+
     calls = [json.loads(line) for line in log.read_text().splitlines()]
     assert calls == [
         ["apply", "--dry-run"],
@@ -254,6 +269,12 @@ def test_apply_passthrough_dry_run_and_override_protection(tmp_path: Path):
         ["apply", "--dry-run=false", "--dry-run"],
         ["dump-config", "--format", "json"],
         ["update", "--dry-run", "--"],
+        ["dump-config", "--format", "json"],
+        ["apply", "-D", "--", "--dry-run"],
+        ["dump-config", "--format", "json"],
+        ["apply", "--dry-run", "-c", "-vn=false"],
+        ["dump-config", "--format", "json"],
+        ["apply", "-Rn"],
         ["dump-config", "--format", "json"],
     ]
 

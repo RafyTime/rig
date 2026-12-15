@@ -58,24 +58,56 @@ def root(
 
 _TRUE_VALUES = frozenset({"1", "t", "true"})
 _FALSE_VALUES = frozenset({"0", "f", "false"})
-# Chezmoi short flags that consume the remainder of a short-flag cluster as a value.
-_CHEZMOI_VALUE_SHORT_FLAGS = frozenset("cDioRSWx")
+# Chezmoi flags that consume a required value (either the rest of a short-flag
+# cluster or the next argv token). `-R` / `--refresh-externals` uses an optional
+# value (`=always`) so it never consumes following characters or tokens.
+_CHEZMOI_VALUE_SHORT_FLAGS = frozenset("cDioSWx")
+_CHEZMOI_VALUE_LONG_FLAGS = frozenset(
+    {
+        "--age-recipient",
+        "--age-recipient-file",
+        "--cache",
+        "--color",
+        "--config",
+        "--config-format",
+        "--destination",
+        "--exclude",
+        "--include",
+        "--mode",
+        "--output",
+        "--override-data",
+        "--override-data-file",
+        "--persistent-state",
+        "--progress",
+        "--source",
+        "--use-builtin-age",
+        "--use-builtin-git",
+        "--working-tree",
+    }
+)
 
 
-def _parse_bool_flag(
+def _scan_chezmoi_args(
     args: Sequence[str],
     *,
     long_name: str,
     short_name: str,
     default: bool,
-) -> bool:
-    """Return the effective last-wins value of a chezmoi boolean flag in args."""
+) -> tuple[bool, int]:
+    """Return ``(flag_value, terminator_index)`` for a chezmoi boolean flag.
+
+    Respects chezmoi/pflag last-wins semantics, bundled short flags, value-taking
+    flags (so flag values like ``-D --`` or ``-c -vn=false`` are not misparsed),
+    and the true ``--`` option terminator.
+    """
     value = default
     long_prefix = f"{long_name}="
     short_char = short_name.lstrip("-")
-    for arg in args:
+    i = 0
+    while i < len(args):
+        arg = args[i]
         if arg == "--":
-            break
+            return value, i
         if arg == long_name:
             value = True
         elif arg.startswith(long_prefix):
@@ -84,10 +116,14 @@ def _parse_bool_flag(
                 value = True
             elif raw in _FALSE_VALUES:
                 value = False
+        elif arg in _CHEZMOI_VALUE_LONG_FLAGS:
+            i += 1
         elif arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
             cluster, eq, raw = arg[1:].partition("=")
             for index, ch in enumerate(cluster):
                 if ch in _CHEZMOI_VALUE_SHORT_FLAGS:
+                    if not eq and index == len(cluster) - 1:
+                        i += 1
                     break
                 if ch == short_char:
                     if eq and index == len(cluster) - 1:
@@ -98,17 +134,8 @@ def _parse_bool_flag(
                             value = False
                     else:
                         value = True
-    return value
-
-
-def _insert_flag(args: list[str], flag: str) -> None:
-    """Insert flag last among options (before any '--' terminator)."""
-    try:
-        index = args.index("--")
-    except ValueError:
-        args.append(flag)
-    else:
-        args.insert(index, flag)
+        i += 1
+    return value, len(args)
 
 
 def _run_chezmoi(command: str, args: Sequence[str]) -> int:
@@ -186,13 +213,14 @@ def apply(
     """Apply dotfiles, then sync skills once."""
     show_release_notice()
     args = list(context.args)
-    if dry_run:
-        # Last among options so a passed-through --dry-run=false cannot override
-        # it, while staying before any '--' terminator.
-        _insert_flag(args, "--dry-run")
-    effective_dry_run = dry_run or _parse_bool_flag(
+    passthrough_dry_run, insert_at = _scan_chezmoi_args(
         context.args, long_name="--dry-run", short_name="-n", default=False
     )
+    if dry_run:
+        # Last among options so a passed-through --dry-run=false cannot override
+        # it, while staying before any true '--' terminator (not a flag value).
+        args.insert(insert_at, "--dry-run")
+    effective_dry_run = dry_run or passthrough_dry_run
     code = _run_chezmoi("apply", args)
     if code != 0:
         raise typer.Exit(code)
@@ -220,20 +248,22 @@ def update(
     """Pull Rig, then apply dotfiles and sync skills once."""
     show_release_notice()
     args = list(context.args)
-    if dry_run:
-        # Last among options so a passed-through --dry-run=false cannot override
-        # it, while staying before any '--' terminator.
-        _insert_flag(args, "--dry-run")
-    if no_apply:
-        # Last among options so a passed-through --apply cannot override it,
-        # while staying before any '--' terminator.
-        _insert_flag(args, "--apply=false")
-    effective_dry_run = dry_run or _parse_bool_flag(
+    passthrough_dry_run, insert_at = _scan_chezmoi_args(
         context.args, long_name="--dry-run", short_name="-n", default=False
     )
-    effective_apply = not no_apply and _parse_bool_flag(
+    passthrough_apply, _ = _scan_chezmoi_args(
         context.args, long_name="--apply", short_name="-a", default=True
     )
+    if no_apply:
+        # Last among options so a passed-through --apply cannot override it,
+        # while staying before any true '--' terminator.
+        args.insert(insert_at, "--apply=false")
+    if dry_run:
+        # Last among options so a passed-through --dry-run=false cannot override
+        # it, while staying before any true '--' terminator.
+        args.insert(insert_at, "--dry-run")
+    effective_dry_run = dry_run or passthrough_dry_run
+    effective_apply = not no_apply and passthrough_apply
     code = _run_chezmoi("update", args)
     if code != 0 or not effective_apply:
         raise typer.Exit(code)
