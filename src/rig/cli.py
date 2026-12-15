@@ -90,9 +90,12 @@ PASSTHROUGH = {"allow_extra_args": True, "ignore_unknown_options": True}
 
 @app.command(context_settings=PASSTHROUGH)
 def diff(context: typer.Context) -> None:
-    """Preview pending dotfile changes without writing anything."""
+    """Preview pending dotfile and skill changes without writing anything."""
     show_release_notice()
-    raise typer.Exit(_run_chezmoi("diff", context.args))
+    code = _run_chezmoi("diff", context.args)
+    if code != 0:
+        raise typer.Exit(code)
+    raise typer.Exit(_sync_skills("diff", dry_run=True))
 
 
 @app.command(context_settings=PASSTHROUGH)
