@@ -56,6 +56,35 @@ def root(
     pass
 
 
+_TRUE_VALUES = frozenset({"1", "t", "true"})
+_FALSE_VALUES = frozenset({"0", "f", "false"})
+
+
+def _parse_bool_flag(
+    args: Sequence[str],
+    *,
+    long_name: str,
+    short_name: str,
+    default: bool,
+) -> bool:
+    """Return the effective last-wins value of a chezmoi boolean flag in args."""
+    value = default
+    long_prefix = f"{long_name}="
+    short_prefix = f"{short_name}="
+    for arg in args:
+        if arg == "--":
+            break
+        if arg in (long_name, short_name):
+            value = True
+        elif arg.startswith((long_prefix, short_prefix)):
+            raw = arg.split("=", 1)[1].lower()
+            if raw in _TRUE_VALUES:
+                value = True
+            elif raw in _FALSE_VALUES:
+                value = False
+    return value
+
+
 def _run_chezmoi(command: str, args: Sequence[str]) -> int:
     try:
         executable = tools.find(command, "chezmoi")
@@ -64,16 +93,34 @@ def _run_chezmoi(command: str, args: Sequence[str]) -> int:
         fail(error)
 
 
-def _sync_skills(command: str, *, dry_run: bool = False) -> int:
+def _execute_skills(
+    caller: str,
+    action: skills_engine.Command,
+    *,
+    dry_run: bool = False,
+    adopt_existing: bool = False,
+    only: list[str] | None = None,
+) -> int:
     try:
-        checkout = chezmoi.inspect(command)
-        report = skills_engine.sync(
-            checkout.working_tree,
-            checkout.dest_dir,
-            dry_run=dry_run,
-            confirm=confirm_skill_removals,
-            on_download=download_status,
-        )
+        checkout = chezmoi.inspect(caller)
+        if action == "sync":
+            report = skills_engine.sync(
+                checkout.working_tree,
+                checkout.dest_dir,
+                dry_run=dry_run,
+                adopt_existing=adopt_existing,
+                confirm=confirm_skill_removals,
+                on_download=download_status,
+            )
+        else:
+            report = skills_engine.update(
+                checkout.working_tree,
+                checkout.dest_dir,
+                only=only,
+                dry_run=dry_run,
+                confirm=confirm_skill_removals,
+                on_download=download_status,
+            )
     except (
         tools.DependencyError,
         chezmoi.ChezmoiError,
@@ -95,7 +142,7 @@ def diff(context: typer.Context) -> None:
     code = _run_chezmoi("diff", context.args)
     if code != 0:
         raise typer.Exit(code)
-    raise typer.Exit(_sync_skills("diff", dry_run=True))
+    raise typer.Exit(_execute_skills("diff", "sync", dry_run=True))
 
 
 @app.command(context_settings=PASSTHROUGH)
@@ -112,11 +159,18 @@ def apply(
 ) -> None:
     """Apply dotfiles, then sync skills once."""
     show_release_notice()
-    args = ["--dry-run", *context.args] if dry_run else context.args
+    args = list(context.args)
+    if dry_run:
+        # Last so a passed-through --dry-run=false cannot override it; chezmoi
+        # keeps the last value of a repeated flag.
+        args.append("--dry-run")
+    effective_dry_run = dry_run or _parse_bool_flag(
+        context.args, long_name="--dry-run", short_name="-n", default=False
+    )
     code = _run_chezmoi("apply", args)
     if code != 0:
         raise typer.Exit(code)
-    raise typer.Exit(_sync_skills("apply", dry_run=dry_run))
+    raise typer.Exit(_execute_skills("apply", "sync", dry_run=effective_dry_run))
 
 
 @app.command(context_settings=PASSTHROUGH)
@@ -133,21 +187,31 @@ def update(
         typer.Option(
             "-n",
             "--dry-run",
-            help="Preview dotfile and skill changes without writing anything.",
+            help="Preview dotfile and skill changes without modifying dotfiles or installed copies.",
         ),
     ] = False,
 ) -> None:
     """Pull Rig, then apply dotfiles and sync skills once."""
     show_release_notice()
-    args = ["--dry-run", *context.args] if dry_run else list(context.args)
+    args = list(context.args)
+    if dry_run:
+        # Last so a passed-through --dry-run=false cannot override it; chezmoi
+        # keeps the last value of a repeated flag.
+        args.append("--dry-run")
     if no_apply:
         # Last so a passed-through --apply cannot override it; chezmoi keeps the
         # last value of a repeated flag.
         args.append("--apply=false")
+    effective_dry_run = dry_run or _parse_bool_flag(
+        context.args, long_name="--dry-run", short_name="-n", default=False
+    )
+    effective_apply = not no_apply and _parse_bool_flag(
+        context.args, long_name="--apply", short_name="-a", default=True
+    )
     code = _run_chezmoi("update", args)
-    if code != 0 or no_apply:
+    if code != 0 or not effective_apply:
         raise typer.Exit(code)
-    raise typer.Exit(_sync_skills("update", dry_run=dry_run))
+    raise typer.Exit(_execute_skills("update", "sync", dry_run=effective_dry_run))
 
 
 @app.command()
@@ -210,45 +274,6 @@ def download_status(
     return errors.status(f"Downloading {label} from {source}...")
 
 
-def run_skills(
-    command: skills_engine.Command,
-    *,
-    dry_run: bool = False,
-    adopt_existing: bool = False,
-    only: list[str] | None = None,
-) -> None:
-    show_release_notice()
-    name = f"skills {command}"
-    try:
-        checkout = chezmoi.inspect(name)
-        if command == "sync":
-            report = skills_engine.sync(
-                checkout.working_tree,
-                checkout.dest_dir,
-                dry_run=dry_run,
-                adopt_existing=adopt_existing,
-                confirm=confirm_skill_removals,
-                on_download=download_status,
-            )
-        else:
-            report = skills_engine.update(
-                checkout.working_tree,
-                checkout.dest_dir,
-                only=only,
-                dry_run=dry_run,
-                confirm=confirm_skill_removals,
-                on_download=download_status,
-            )
-    except (
-        tools.DependencyError,
-        chezmoi.ChezmoiError,
-        skills_engine.SkillsError,
-    ) as error:
-        fail(error)
-    render_skills_report(report)
-    raise typer.Exit(report.exit_code)
-
-
 @skills_app.command("sync")
 def skills_sync(
     dry_run: Annotated[
@@ -265,7 +290,12 @@ def skills_sync(
     ] = False,
 ) -> None:
     """Install missing selections and refresh custom skills; keep downloaded versions."""
-    run_skills("sync", dry_run=dry_run, adopt_existing=adopt_existing)
+    show_release_notice()
+    raise typer.Exit(
+        _execute_skills(
+            "skills sync", "sync", dry_run=dry_run, adopt_existing=adopt_existing
+        )
+    )
 
 
 @skills_app.command("update")
@@ -284,7 +314,10 @@ def skills_update(
     ] = False,
 ) -> None:
     """Refresh selected downloaded skills from upstream."""
-    run_skills("update", dry_run=dry_run, only=skills or None)
+    show_release_notice()
+    raise typer.Exit(
+        _execute_skills("skills update", "update", dry_run=dry_run, only=skills or None)
+    )
 
 
 @self_app.command("update")

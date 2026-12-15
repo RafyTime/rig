@@ -48,7 +48,8 @@ rig apply          # Apply locally and sync skills once
 chezmoi push       # Stage, commit, and push repo changes intentionally
 ```
 
-`rig diff` delegates to chezmoi's active setup. `rig apply` runs chezmoi to apply
+`rig diff` runs chezmoi's diff and, if chezmoi exits 0, previews the built-in
+skills sync plan without writing anything. `rig apply` runs chezmoi to apply
 dotfiles and, if chezmoi exits 0, runs the built-in skills engine once in Python
 (`-n` / `--dry-run` previews both dotfiles and skills without writing anything).
 Extra arguments pass through to chezmoi; a `--` separator is dropped, so write a
@@ -59,7 +60,8 @@ for all commands and `rig --version` for the installed release.
 
 On another device, `rig update` pulls Rig, applies dotfiles via chezmoi, and runs
 built-in skills sync once without refreshing downloaded versions (`-n` / `--dry-run`
-previews both without writing). To pull without applying dotfiles or syncing skills,
+forwards dry-run mode to chezmoi and skills sync without modifying dotfiles or
+installed copies). To pull without applying dotfiles or syncing skills,
 run `rig update --no-apply`, then `rig diff` and `rig apply`.
 Automatic commits, pushes, and background sync are disabled. Agents must not
 commit or push unless explicitly requested.
@@ -114,8 +116,10 @@ machine sets `sourceDir = "/home/lplata/Code/rig"`.
 
 ## Skills
 
-The skills engine is built into the `rig` CLI. `rig apply` and `rig update` run
-it automatically after chezmoi succeeds, without chezmoi hook scripts or `uv`.
+The skills engine is built into the `rig` CLI. `rig diff` previews the skills
+sync plan after `chezmoi diff` without writing anything, while `rig apply` and
+`rig update` run sync automatically after chezmoi succeeds, without chezmoi hook
+scripts or `uv`.
 Sync refreshes custom skills and uses Bun (`bunx`) with `skills@latest` only
 when fetching missing downloaded skills. Use an explicit update to refresh
 installed downloaded skills.

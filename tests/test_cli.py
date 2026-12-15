@@ -36,11 +36,11 @@ def test_help_lists_dotfile_commands():
     [
         (["diff"], "diff --exclude scripts"),
         (["apply"], "apply --exclude scripts"),
-        (["apply", "--dry-run"], "apply --dry-run --exclude scripts"),
-        (["apply", "-n"], "apply --dry-run --exclude scripts"),
+        (["apply", "--dry-run"], "apply --exclude scripts --dry-run"),
+        (["apply", "-n"], "apply --exclude scripts --dry-run"),
         (["update"], "update --exclude scripts"),
-        (["update", "--dry-run"], "update --dry-run --exclude scripts"),
-        (["update", "-n"], "update --dry-run --exclude scripts"),
+        (["update", "--dry-run"], "update --exclude scripts --dry-run"),
+        (["update", "-n"], "update --exclude scripts --dry-run"),
         (["update", "--no-apply"], "update --exclude scripts --apply=false"),
     ],
 )
@@ -132,7 +132,7 @@ def test_chezmoi_that_cannot_start_stops_with_plain_recovery_step(tmp_path: Path
     assert "Traceback" not in result.stderr
 
 
-def _fake_chezmoi_for_orchestration(
+def _fake_chezmoi(
     tools: Path, checkout: Path, dest: Path, *, exit_code: int = 0
 ) -> Path:
     log = tools / "chezmoi-calls.log"
@@ -147,6 +147,7 @@ def _fake_chezmoi_for_orchestration(
         'if sys.argv[1:] == ["dump-config", "--format", "json"]:\n'
         f'    print(json.dumps({{"workingTree": {str(checkout)!r}, "destDir": {str(dest)!r}}}))\n'
         "    sys.exit(0)\n"
+        'print("chezmoi", *sys.argv[1:])\n'
         f"sys.exit({exit_code})\n",
     )
     return log
@@ -168,7 +169,7 @@ def test_apply_syncs_skills_natively_without_uv_and_forwards_dry_run(tmp_path: P
             }
         )
     )
-    log = _fake_chezmoi_for_orchestration(tools, checkout, home)
+    log = _fake_chezmoi(tools, checkout, home)
     # PATH has only fake chezmoi — no uv, no hooks, no agents/skills.py.
     env = dict(os.environ, PATH=str(tools), HOME=str(home), USERPROFILE=str(home))
 
@@ -197,6 +198,87 @@ def test_apply_syncs_skills_natively_without_uv_and_forwards_dry_run(tmp_path: P
     ]
 
 
+def test_apply_passthrough_dry_run_and_override_protection(tmp_path: Path):
+    tools = tmp_path / "bin"
+    checkout = tmp_path / "rig"
+    home = tmp_path / "home"
+    tools.mkdir()
+    home.mkdir()
+    (checkout / "agents/skills/mine").mkdir(parents=True)
+    (checkout / "agents/skills/mine/SKILL.md").write_text("custom v1")
+    (checkout / "agents/skills.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "sources": [{"source": "./agents/skills", "skills": ["mine"]}],
+            }
+        )
+    )
+    log = _fake_chezmoi(tools, checkout, home)
+    env = dict(os.environ, PATH=str(tools), HOME=str(home), USERPROFILE=str(home))
+
+    passthrough = rig("apply", "--", "--dry-run", env=env)
+    assert passthrough.returncode == 0, passthrough.stdout + passthrough.stderr
+    assert "Skills sync plan:" in passthrough.stdout
+    assert "would install mine" in passthrough.stdout
+    assert not (home / ".agents").exists()
+    assert not (home / ".claude").exists()
+
+    protected = rig("apply", "--dry-run", "--", "--dry-run=false", env=env)
+    assert protected.returncode == 0, protected.stdout + protected.stderr
+    assert "Skills sync plan:" in protected.stdout
+    assert "would install mine" in protected.stdout
+    assert not (home / ".agents").exists()
+    assert not (home / ".claude").exists()
+
+    calls = [json.loads(line) for line in log.read_text().splitlines()]
+    assert calls == [
+        ["apply", "--dry-run"],
+        ["dump-config", "--format", "json"],
+        ["apply", "--dry-run=false", "--dry-run"],
+        ["dump-config", "--format", "json"],
+    ]
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_chezmoi_args"),
+    [
+        (["--apply=false"], ["update", "--apply=false"]),
+        (["--", "--apply=false"], ["update", "--apply=false"]),
+        (["-a=false"], ["update", "-a=false"]),
+    ],
+)
+def test_update_passthrough_apply_false_skips_skills_sync(
+    tmp_path: Path, extra_args: list[str], expected_chezmoi_args: list[str]
+):
+    tools = tmp_path / "bin"
+    checkout = tmp_path / "rig"
+    home = tmp_path / "home"
+    tools.mkdir()
+    home.mkdir()
+    (checkout / "agents/skills/mine").mkdir(parents=True)
+    (checkout / "agents/skills/mine/SKILL.md").write_text("custom v1")
+    (checkout / "agents/skills.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "sources": [{"source": "./agents/skills", "skills": ["mine"]}],
+            }
+        )
+    )
+    log = _fake_chezmoi(tools, checkout, home)
+    env = dict(os.environ, PATH=str(tools), HOME=str(home), USERPROFILE=str(home))
+
+    result = rig("update", *extra_args, env=env)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Skills sync" not in result.stdout + result.stderr
+    assert not (home / ".agents").exists()
+    assert not (home / ".claude").exists()
+    calls = [json.loads(line) for line in log.read_text().splitlines()]
+    assert calls == [expected_chezmoi_args]
+
+
 @pytest.mark.parametrize("command", ["apply", "update"])
 def test_chezmoi_failure_skips_skills_sync(tmp_path: Path, command: str):
     tools = tmp_path / "bin"
@@ -214,7 +296,7 @@ def test_chezmoi_failure_skips_skills_sync(tmp_path: Path, command: str):
             }
         )
     )
-    log = _fake_chezmoi_for_orchestration(tools, checkout, home, exit_code=4)
+    log = _fake_chezmoi(tools, checkout, home, exit_code=4)
     env = dict(os.environ, PATH=str(tools), HOME=str(home), USERPROFILE=str(home))
 
     result = rig(command, env=env)
@@ -226,8 +308,37 @@ def test_chezmoi_failure_skips_skills_sync(tmp_path: Path, command: str):
     assert calls == [[command]]
 
 
+@pytest.mark.parametrize("command", ["diff", "apply", "update"])
+def test_interrupted_chezmoi_skips_skills_sync(tmp_path: Path, command: str):
+    tools = tmp_path / "bin"
+    checkout = tmp_path / "rig"
+    home = tmp_path / "home"
+    tools.mkdir()
+    home.mkdir()
+    (checkout / "agents/skills/mine").mkdir(parents=True)
+    (checkout / "agents/skills/mine/SKILL.md").write_text("custom v1")
+    (checkout / "agents/skills.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "sources": [{"source": "./agents/skills", "skills": ["mine"]}],
+            }
+        )
+    )
+    log = _fake_chezmoi(tools, checkout, home, exit_code=130)
+    env = dict(os.environ, PATH=str(tools), HOME=str(home), USERPROFILE=str(home))
+
+    result = rig(command, env=env)
+
+    assert result.returncode == 130
+    assert "Skills sync" not in result.stdout + result.stderr
+    assert not (home / ".agents").exists()
+    calls = [json.loads(line) for line in log.read_text().splitlines()]
+    assert calls == [[command]]
+
+
 @needs_chezmoi
-def test_diff_previews_and_each_apply_syncs_skills_once_from_outside_checkout(
+def test_apply_dry_run_previews_and_each_apply_syncs_skills_once_from_outside_checkout(
     tmp_path: Path,
 ):
     checkout, home, elsewhere = tmp_path / "rig", tmp_path / "home", tmp_path / "cwd"
@@ -326,35 +437,6 @@ def test_diff_shows_up_to_date_skills_summary_alongside_dotfile_diff(tmp_path: P
     assert not (home / ".example").exists()
 
 
-def _fake_chezmoi_for_diff(
-    tools: Path,
-    checkout: Path,
-    dest: Path,
-    *,
-    diff_exit: int = 0,
-    calls_log: Path | None = None,
-) -> None:
-    log_line = (
-        f"with open({str(calls_log)!r}, 'a', encoding='utf-8') as f:\n"
-        "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-        if calls_log is not None
-        else ""
-    )
-    fake_python_tool(
-        tools,
-        "chezmoi",
-        "import json, sys\n"
-        f"{log_line}"
-        'if sys.argv[1:2] == ["diff"]:\n'
-        '    print("chezmoi", *sys.argv[1:])\n'
-        f"    sys.exit({diff_exit})\n"
-        'if sys.argv[1:] == ["dump-config", "--format", "json"]:\n'
-        f'    print(json.dumps({{"workingTree": {str(checkout)!r}, "destDir": {str(dest)!r}}}))\n'
-        "    sys.exit(0)\n"
-        'sys.exit(f"unexpected args: {sys.argv[1:]}")\n',
-    )
-
-
 def test_diff_lists_planned_skill_changes_without_downloading_or_writing(
     tmp_path: Path,
 ):
@@ -377,7 +459,7 @@ def test_diff_lists_planned_skill_changes_without_downloading_or_writing(
             }
         )
     )
-    _fake_chezmoi_for_diff(tools, checkout, home)
+    _fake_chezmoi(tools, checkout, home)
     # PATH has only fake chezmoi — no uv and no bunx.
     env = dict(os.environ, PATH=str(tools), HOME=str(home), USERPROFILE=str(home))
 
@@ -439,7 +521,7 @@ def test_diff_lists_legacy_link_migration_without_modifying_links(tmp_path: Path
             }
         )
     )
-    _fake_chezmoi_for_diff(tools, checkout, home)
+    _fake_chezmoi(tools, checkout, home)
     env = dict(os.environ, PATH=str(tools), HOME=str(home), USERPROFILE=str(home))
 
     assert rig("skills", "sync", cwd=tmp_path, env=env).returncode == 0
@@ -475,7 +557,7 @@ def test_diff_forwards_passthrough_arguments_and_shows_skills_plan(tmp_path: Pat
     (checkout / "agents/skills.json").write_text(
         json.dumps({"version": 1, "sources": []})
     )
-    _fake_chezmoi_for_diff(tools, checkout, home)
+    _fake_chezmoi(tools, checkout, home)
     # PATH has only fake chezmoi — no uv and no bunx.
     env = dict(os.environ, PATH=str(tools), HOME=str(home), USERPROFILE=str(home))
 
@@ -494,11 +576,10 @@ def test_diff_skips_skills_plan_when_chezmoi_fails(tmp_path: Path):
     tools = tmp_path / "bin"
     checkout = tmp_path / "checkout"
     home = tmp_path / "home"
-    calls = tmp_path / "calls.log"
     tools.mkdir()
     checkout.mkdir()
     home.mkdir()
-    _fake_chezmoi_for_diff(tools, checkout, home, diff_exit=7, calls_log=calls)
+    calls = _fake_chezmoi(tools, checkout, home, exit_code=7)
     env = dict(os.environ, PATH=str(tools), HOME=str(home), USERPROFILE=str(home))
 
     result = rig("diff", cwd=tmp_path, env=env)
