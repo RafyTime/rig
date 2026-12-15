@@ -58,6 +58,8 @@ def root(
 
 _TRUE_VALUES = frozenset({"1", "t", "true"})
 _FALSE_VALUES = frozenset({"0", "f", "false"})
+# Chezmoi short flags that consume the remainder of a short-flag cluster as a value.
+_CHEZMOI_VALUE_SHORT_FLAGS = frozenset("cDioRSWx")
 
 
 def _parse_bool_flag(
@@ -70,19 +72,43 @@ def _parse_bool_flag(
     """Return the effective last-wins value of a chezmoi boolean flag in args."""
     value = default
     long_prefix = f"{long_name}="
-    short_prefix = f"{short_name}="
+    short_char = short_name.lstrip("-")
     for arg in args:
         if arg == "--":
             break
-        if arg in (long_name, short_name):
+        if arg == long_name:
             value = True
-        elif arg.startswith((long_prefix, short_prefix)):
+        elif arg.startswith(long_prefix):
             raw = arg.split("=", 1)[1].lower()
             if raw in _TRUE_VALUES:
                 value = True
             elif raw in _FALSE_VALUES:
                 value = False
+        elif arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
+            cluster, eq, raw = arg[1:].partition("=")
+            for index, ch in enumerate(cluster):
+                if ch in _CHEZMOI_VALUE_SHORT_FLAGS:
+                    break
+                if ch == short_char:
+                    if eq and index == len(cluster) - 1:
+                        lowered = raw.lower()
+                        if lowered in _TRUE_VALUES:
+                            value = True
+                        elif lowered in _FALSE_VALUES:
+                            value = False
+                    else:
+                        value = True
     return value
+
+
+def _insert_flag(args: list[str], flag: str) -> None:
+    """Insert flag last among options (before any '--' terminator)."""
+    try:
+        index = args.index("--")
+    except ValueError:
+        args.append(flag)
+    else:
+        args.insert(index, flag)
 
 
 def _run_chezmoi(command: str, args: Sequence[str]) -> int:
@@ -161,9 +187,9 @@ def apply(
     show_release_notice()
     args = list(context.args)
     if dry_run:
-        # Last so a passed-through --dry-run=false cannot override it; chezmoi
-        # keeps the last value of a repeated flag.
-        args.append("--dry-run")
+        # Last among options so a passed-through --dry-run=false cannot override
+        # it, while staying before any '--' terminator.
+        _insert_flag(args, "--dry-run")
     effective_dry_run = dry_run or _parse_bool_flag(
         context.args, long_name="--dry-run", short_name="-n", default=False
     )
@@ -195,13 +221,13 @@ def update(
     show_release_notice()
     args = list(context.args)
     if dry_run:
-        # Last so a passed-through --dry-run=false cannot override it; chezmoi
-        # keeps the last value of a repeated flag.
-        args.append("--dry-run")
+        # Last among options so a passed-through --dry-run=false cannot override
+        # it, while staying before any '--' terminator.
+        _insert_flag(args, "--dry-run")
     if no_apply:
-        # Last so a passed-through --apply cannot override it; chezmoi keeps the
-        # last value of a repeated flag.
-        args.append("--apply=false")
+        # Last among options so a passed-through --apply cannot override it,
+        # while staying before any '--' terminator.
+        _insert_flag(args, "--apply=false")
     effective_dry_run = dry_run or _parse_bool_flag(
         context.args, long_name="--dry-run", short_name="-n", default=False
     )

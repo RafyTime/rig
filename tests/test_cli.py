@@ -224,6 +224,13 @@ def test_apply_passthrough_dry_run_and_override_protection(tmp_path: Path):
     assert not (home / ".agents").exists()
     assert not (home / ".claude").exists()
 
+    bundled = rig("apply", "--", "-vn", env=env)
+    assert bundled.returncode == 0, bundled.stdout + bundled.stderr
+    assert "Skills sync plan:" in bundled.stdout
+    assert "would install mine" in bundled.stdout
+    assert not (home / ".agents").exists()
+    assert not (home / ".claude").exists()
+
     protected = rig("apply", "--dry-run", "--", "--dry-run=false", env=env)
     assert protected.returncode == 0, protected.stdout + protected.stderr
     assert "Skills sync plan:" in protected.stdout
@@ -231,11 +238,22 @@ def test_apply_passthrough_dry_run_and_override_protection(tmp_path: Path):
     assert not (home / ".agents").exists()
     assert not (home / ".claude").exists()
 
+    before_terminator = rig("update", "-n", "--", "--", env=env)
+    assert before_terminator.returncode == 0, (
+        before_terminator.stdout + before_terminator.stderr
+    )
+    assert "Skills sync plan:" in before_terminator.stdout
+    assert not (home / ".agents").exists()
+
     calls = [json.loads(line) for line in log.read_text().splitlines()]
     assert calls == [
         ["apply", "--dry-run"],
         ["dump-config", "--format", "json"],
+        ["apply", "-vn"],
+        ["dump-config", "--format", "json"],
         ["apply", "--dry-run=false", "--dry-run"],
+        ["dump-config", "--format", "json"],
+        ["update", "--dry-run", "--"],
         ["dump-config", "--format", "json"],
     ]
 
@@ -246,6 +264,7 @@ def test_apply_passthrough_dry_run_and_override_protection(tmp_path: Path):
         (["--apply=false"], ["update", "--apply=false"]),
         (["--", "--apply=false"], ["update", "--apply=false"]),
         (["-a=false"], ["update", "-a=false"]),
+        (["--", "-va=false"], ["update", "-va=false"]),
     ],
 )
 def test_update_passthrough_apply_false_skips_skills_sync(
