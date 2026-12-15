@@ -129,6 +129,22 @@ class _PendingFetch:
     installed_digest: str | None
 
 
+@dataclass(frozen=True)
+class _PendingAdoption:
+    name: str
+    record: _Ownership
+
+
+@dataclass(frozen=True)
+class _PendingPublish:
+    name: str
+    candidate: Path
+    target: Path
+    record: _Ownership
+    expected_link: Path | None
+    completed_action: Action
+
+
 @dataclass
 class _RunContext:
     outcomes: list[SkillOutcome]
@@ -461,6 +477,7 @@ def _reconcile_destination(
     upstream_failures: set[str],
     ctx: _RunContext,
     check_removals: bool = True,
+    check_download_tool: Callable[[], None] | None = None,
 ) -> _DestinationState:
     state = _load_ownership(dest.state_file, dest.state_label)
     records = state["skills"]
@@ -477,6 +494,8 @@ def _reconcile_destination(
 
     _check_safe_root(dest)
 
+    pending_adoptions: list[_PendingAdoption] = []
+    pending_publishes: list[_PendingPublish] = []
     pending_fetches: dict[str, list[_PendingFetch]] = {}
 
     for name in sorted(selected):
@@ -576,16 +595,14 @@ def _reconcile_destination(
                     raise ValueError(
                         "unmanaged installation; adoption requires matching source and --adopt-existing"
                     )
-                if not dry_run:
-                    records[name] = {"source": source, "digest": installed_digest}
-                    _save_json(dest.state_file, state)
-                ctx.outcomes.append(
-                    SkillOutcome(
-                        dest.name,
-                        name,
-                        "would_adopt" if dry_run else "adopted",
+                if dry_run:
+                    ctx.outcomes.append(SkillOutcome(dest.name, name, "would_adopt"))
+                else:
+                    pending_adoptions.append(
+                        _PendingAdoption(
+                            name, {"source": source, "digest": installed_digest}
+                        )
                     )
-                )
                 if wanted is not None and installed_digest == wanted:
                     continue
 
@@ -620,17 +637,17 @@ def _reconcile_destination(
 
             if candidate is not None:
                 assert wanted is not None
-                dest.root.mkdir(parents=True, exist_ok=True)
                 record: _Ownership = {"source": source, "digest": wanted}
-                _publish(
-                    candidate,
-                    target,
-                    state,
-                    record,
-                    dest.state_file,
-                    expected_link=expected_link if migrating else None,
+                pending_publishes.append(
+                    _PendingPublish(
+                        name=name,
+                        candidate=candidate,
+                        target=target,
+                        record=record,
+                        expected_link=expected_link if migrating else None,
+                        completed_action=actions.completed,
+                    )
                 )
-                ctx.outcomes.append(SkillOutcome(dest.name, name, actions.completed))
             else:
                 pending_fetches.setdefault(source, []).append(
                     _PendingFetch(name, installed_digest)
@@ -638,6 +655,40 @@ def _reconcile_destination(
         except (ValueError, OSError, subprocess.SubprocessError) as error:
             ctx.failures.append(name)
             ctx.record_error(dest.name, name, error)
+
+    # Verify external download tooling before writing any local changes so a
+    # missing `bunx` aborts cleanly without leaving unreported partial writes.
+    if pending_fetches and check_download_tool is not None:
+        check_download_tool()
+
+    for adoption in pending_adoptions:
+        try:
+            records[adoption.name] = adoption.record
+            _save_json(dest.state_file, state)
+            ctx.outcomes.append(SkillOutcome(dest.name, adoption.name, "adopted"))
+        except (ValueError, OSError) as error:
+            ctx.failures.append(adoption.name)
+            ctx.record_error(dest.name, adoption.name, error)
+
+    for publish_item in pending_publishes:
+        try:
+            dest.root.mkdir(parents=True, exist_ok=True)
+            _publish(
+                publish_item.candidate,
+                publish_item.target,
+                state,
+                publish_item.record,
+                dest.state_file,
+                expected_link=publish_item.expected_link,
+            )
+            ctx.outcomes.append(
+                SkillOutcome(
+                    dest.name, publish_item.name, publish_item.completed_action
+                )
+            )
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            ctx.failures.append(publish_item.name)
+            ctx.record_error(dest.name, publish_item.name, error)
 
     for source, items in pending_fetches.items():
         remote_source = source.removeprefix("remote:")
@@ -859,6 +910,9 @@ def _reconcile(
             )
             dest_states: list[_DestinationState] = []
 
+            def check_download_tool() -> None:
+                tools.find(caller, "bunx")
+
             for dest in destinations:
                 dest_state = _reconcile_destination(
                     dest,
@@ -871,6 +925,9 @@ def _reconcile(
                     upstream_failures=set(ctx.failures),
                     ctx=ctx,
                     check_removals=not bool(only),
+                    check_download_tool=check_download_tool
+                    if fetcher is None
+                    else None,
                 )
                 dest_states.append(dest_state)
 

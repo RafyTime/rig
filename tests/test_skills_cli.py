@@ -330,11 +330,18 @@ def test_missing_bunx_during_download_stops_with_dependency_error_and_install_ur
     checkout = tmp_path / "checkout"
     dest = tmp_path / "dest"
     tools.mkdir()
-    (checkout / "agents").mkdir(parents=True)
+    (checkout / "agents" / "skills" / "mine").mkdir(parents=True)
+    (checkout / "agents" / "skills" / "mine" / "SKILL.md").write_text("custom v1")
     dest.mkdir()
     (checkout / "agents" / "skills.json").write_text(
         json.dumps(
-            {"version": 1, "sources": [{"source": "owner/pack", "skills": ["one"]}]}
+            {
+                "version": 1,
+                "sources": [
+                    {"source": "./agents/skills", "skills": ["mine"]},
+                    {"source": "owner/pack", "skills": ["one"]},
+                ],
+            }
         )
     )
     _fake_chezmoi_config(tools, checkout, dest)
@@ -356,6 +363,8 @@ def test_missing_bunx_during_download_stops_with_dependency_error_and_install_ur
     assert "Error: rig skills sync needs bunx to download skills" in result.stderr
     assert "https://bun.sh/docs/installation" in result.stderr
     assert "\x1b[" not in result.stderr
+    assert not (dest / ".agents").exists()
+    assert not (dest / ".claude").exists()
 
 
 def test_skills_sync_runs_natively_without_uv_on_path(tmp_path: Path):
