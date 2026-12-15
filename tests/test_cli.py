@@ -144,7 +144,7 @@ def _fake_chezmoi(
         f"log = Path({str(log)!r})\n"
         'with log.open("a", encoding="utf-8") as fh:\n'
         "    print(json.dumps(sys.argv[1:]), file=fh)\n"
-        'if sys.argv[1:] == ["dump-config", "--format", "json"]:\n'
+        'if sys.argv[1:4] == ["dump-config", "--format", "json"]:\n'
         f'    print(json.dumps({{"workingTree": {str(checkout)!r}, "destDir": {str(dest)!r}}}))\n'
         "    sys.exit(0)\n"
         'print("chezmoi", *sys.argv[1:])\n'
@@ -271,9 +271,9 @@ def test_apply_passthrough_dry_run_and_override_protection(tmp_path: Path):
         ["update", "--dry-run", "--"],
         ["dump-config", "--format", "json"],
         ["apply", "-D", "--", "--dry-run"],
-        ["dump-config", "--format", "json"],
+        ["dump-config", "--format", "json", "-D", "--"],
         ["apply", "--dry-run", "-c", "-vn=false"],
-        ["dump-config", "--format", "json"],
+        ["dump-config", "--format", "json", "-c", "-vn=false"],
         ["apply", "-Rn"],
         ["dump-config", "--format", "json"],
     ]
@@ -628,6 +628,60 @@ def test_diff_skips_skills_plan_when_chezmoi_fails(tmp_path: Path):
     assert "Skills sync plan" not in result.stdout
     assert result.stderr == ""
     assert [json.loads(line) for line in calls.read_text().splitlines()] == [["diff"]]
+
+
+@needs_chezmoi
+def test_apply_and_diff_forward_destination_override_to_skills(tmp_path: Path):
+    checkout = tmp_path / "rig"
+    default_home = tmp_path / "home"
+    preview_home = tmp_path / "preview-home"
+    elsewhere = tmp_path / "cwd"
+    for directory in (
+        checkout / "agents/skills/mine",
+        checkout / "home",
+        default_home,
+        preview_home,
+        elsewhere,
+    ):
+        directory.mkdir(parents=True)
+    (checkout / ".chezmoiroot").write_text("home\n")
+    (checkout / "agents/skills/mine/SKILL.md").write_text("custom v1")
+    (checkout / "agents/skills.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "sources": [{"source": "./agents/skills", "skills": ["mine"]}],
+            }
+        )
+    )
+    (checkout / "home/dot_example").write_text("configuration")
+    config = default_home / ".config/chezmoi/chezmoi.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        json.dumps({"sourceDir": str(checkout), "workingTree": str(checkout)})
+    )
+    env = {
+        key: value for key, value in os.environ.items() if not key.startswith("XDG_")
+    }
+    env.update(HOME=str(default_home), USERPROFILE=str(default_home))
+
+    applied = rig("apply", "--destination", str(preview_home), cwd=elsewhere, env=env)
+
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+    assert (preview_home / ".example").read_text() == "configuration"
+    assert (preview_home / ".agents/skills/mine/SKILL.md").read_text() == "custom v1"
+    assert (preview_home / ".claude/skills/mine/SKILL.md").read_text() == "custom v1"
+    assert not (default_home / ".example").exists()
+    assert not (default_home / ".agents").exists()
+    assert not (default_home / ".claude").exists()
+
+    preview = rig("diff", "--destination", str(preview_home), cwd=elsewhere, env=env)
+
+    assert preview.returncode == 0, preview.stdout + preview.stderr
+    assert (
+        "Skills sync plan: 1 selected across .agents and .claude; up to date."
+        in preview.stdout
+    )
 
 
 @pytest.mark.skipif(

@@ -3,6 +3,7 @@
 import shutil
 from collections.abc import Sequence
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from importlib.metadata import version
 from typing import Annotated
 
@@ -62,15 +63,22 @@ _FALSE_VALUES = frozenset({"0", "f", "false"})
 # cluster or the next argv token). `-R` / `--refresh-externals` uses an optional
 # value (`=always`) so it never consumes following characters or tokens.
 _CHEZMOI_VALUE_SHORT_FLAGS = frozenset("cDioSWx")
-_CHEZMOI_VALUE_LONG_FLAGS = frozenset(
+_CHEZMOI_CHECKOUT_SHORT_FLAGS = frozenset("cDSW")
+_CHEZMOI_CHECKOUT_LONG_FLAGS = frozenset(
+    {
+        "--config",
+        "--config-format",
+        "--destination",
+        "--source",
+        "--working-tree",
+    }
+)
+_CHEZMOI_VALUE_LONG_FLAGS = _CHEZMOI_CHECKOUT_LONG_FLAGS | frozenset(
     {
         "--age-recipient",
         "--age-recipient-file",
         "--cache",
         "--color",
-        "--config",
-        "--config-format",
-        "--destination",
         "--exclude",
         "--include",
         "--mode",
@@ -79,63 +87,101 @@ _CHEZMOI_VALUE_LONG_FLAGS = frozenset(
         "--override-data-file",
         "--persistent-state",
         "--progress",
-        "--source",
         "--use-builtin-age",
         "--use-builtin-git",
-        "--working-tree",
     }
 )
 
 
-def _scan_chezmoi_args(
-    args: Sequence[str],
-    *,
-    long_name: str,
-    short_name: str,
-    default: bool,
-) -> tuple[bool, int]:
-    """Return ``(flag_value, terminator_index)`` for a chezmoi boolean flag.
+@dataclass(frozen=True)
+class _ParsedChezmoiArgs:
+    dry_run: bool
+    apply: bool
+    terminator_index: int
+    checkout_args: tuple[str, ...]
 
-    Respects chezmoi/pflag last-wins semantics, bundled short flags, value-taking
-    flags (so flag values like ``-D --`` or ``-c -vn=false`` are not misparsed),
-    and the true ``--`` option terminator.
+
+def _parse_bool_value(raw: str, current: bool) -> bool:
+    lowered = raw.lower()
+    if lowered in _TRUE_VALUES:
+        return True
+    if lowered in _FALSE_VALUES:
+        return False
+    return current
+
+
+def _parse_chezmoi_args(args: Sequence[str]) -> _ParsedChezmoiArgs:
+    """Scan passthrough chezmoi args with pflag semantics.
+
+    Tracks last-wins ``--dry-run``/``-n`` and ``--apply``/``-a`` values, the
+    true ``--`` option terminator, and any checkout/destination overrides
+    (``--config``, ``--config-format``, ``--destination``, ``--source``,
+    ``--working-tree``) so ``chezmoi.inspect`` targets the same checkout/home.
     """
-    value = default
-    long_prefix = f"{long_name}="
-    short_char = short_name.lstrip("-")
+    dry_run = False
+    apply_flag = True
+    checkout_args: list[str] = []
     i = 0
     while i < len(args):
         arg = args[i]
         if arg == "--":
-            return value, i
-        if arg == long_name:
-            value = True
-        elif arg.startswith(long_prefix):
-            raw = arg.split("=", 1)[1].lower()
-            if raw in _TRUE_VALUES:
-                value = True
-            elif raw in _FALSE_VALUES:
-                value = False
-        elif arg in _CHEZMOI_VALUE_LONG_FLAGS:
-            i += 1
-        elif arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
+            return _ParsedChezmoiArgs(
+                dry_run=dry_run,
+                apply=apply_flag,
+                terminator_index=i,
+                checkout_args=tuple(checkout_args),
+            )
+        if arg == "--dry-run":
+            dry_run = True
+        elif arg.startswith("--dry-run="):
+            dry_run = _parse_bool_value(arg.split("=", 1)[1], dry_run)
+        elif arg == "--apply":
+            apply_flag = True
+        elif arg.startswith("--apply="):
+            apply_flag = _parse_bool_value(arg.split("=", 1)[1], apply_flag)
+        elif arg.startswith("--"):
+            flag_name, eq, _ = arg.partition("=")
+            if eq:
+                if flag_name in _CHEZMOI_CHECKOUT_LONG_FLAGS:
+                    checkout_args.append(arg)
+            elif flag_name in _CHEZMOI_VALUE_LONG_FLAGS and i + 1 < len(args):
+                if flag_name in _CHEZMOI_CHECKOUT_LONG_FLAGS:
+                    checkout_args.extend((flag_name, args[i + 1]))
+                i += 1
+        elif arg.startswith("-") and len(arg) > 1:
             cluster, eq, raw = arg[1:].partition("=")
             for index, ch in enumerate(cluster):
                 if ch in _CHEZMOI_VALUE_SHORT_FLAGS:
-                    if not eq and index == len(cluster) - 1:
+                    is_checkout = ch in _CHEZMOI_CHECKOUT_SHORT_FLAGS
+                    if index < len(cluster) - 1:
+                        if is_checkout:
+                            val = cluster[index + 1 :] + (eq + raw if eq else "")
+                            checkout_args.extend((f"-{ch}", val))
+                    elif eq:
+                        if is_checkout:
+                            checkout_args.append(f"-{ch}={raw}")
+                    elif i + 1 < len(args):
+                        if is_checkout:
+                            checkout_args.extend((f"-{ch}", args[i + 1]))
                         i += 1
                     break
-                if ch == short_char:
+                if ch == "n":
                     if eq and index == len(cluster) - 1:
-                        lowered = raw.lower()
-                        if lowered in _TRUE_VALUES:
-                            value = True
-                        elif lowered in _FALSE_VALUES:
-                            value = False
+                        dry_run = _parse_bool_value(raw, dry_run)
                     else:
-                        value = True
+                        dry_run = True
+                elif ch == "a":
+                    if eq and index == len(cluster) - 1:
+                        apply_flag = _parse_bool_value(raw, apply_flag)
+                    else:
+                        apply_flag = True
         i += 1
-    return value, len(args)
+    return _ParsedChezmoiArgs(
+        dry_run=dry_run,
+        apply=apply_flag,
+        terminator_index=len(args),
+        checkout_args=tuple(checkout_args),
+    )
 
 
 def _run_chezmoi(command: str, args: Sequence[str]) -> int:
@@ -153,9 +199,10 @@ def _execute_skills(
     dry_run: bool = False,
     adopt_existing: bool = False,
     only: list[str] | None = None,
+    config_args: Sequence[str] = (),
 ) -> int:
     try:
-        checkout = chezmoi.inspect(caller)
+        checkout = chezmoi.inspect(caller, config_args=config_args)
         if action == "sync":
             report = skills_engine.sync(
                 checkout.working_tree,
@@ -192,10 +239,13 @@ PASSTHROUGH = {"allow_extra_args": True, "ignore_unknown_options": True}
 def diff(context: typer.Context) -> None:
     """Preview pending dotfile and skill changes without writing anything."""
     show_release_notice()
+    parsed = _parse_chezmoi_args(context.args)
     code = _run_chezmoi("diff", context.args)
     if code != 0:
         raise typer.Exit(code)
-    raise typer.Exit(_execute_skills("diff", "sync", dry_run=True))
+    raise typer.Exit(
+        _execute_skills("diff", "sync", dry_run=True, config_args=parsed.checkout_args)
+    )
 
 
 @app.command(context_settings=PASSTHROUGH)
@@ -213,18 +263,23 @@ def apply(
     """Apply dotfiles, then sync skills once."""
     show_release_notice()
     args = list(context.args)
-    passthrough_dry_run, insert_at = _scan_chezmoi_args(
-        context.args, long_name="--dry-run", short_name="-n", default=False
-    )
+    parsed = _parse_chezmoi_args(context.args)
     if dry_run:
         # Last among options so a passed-through --dry-run=false cannot override
         # it, while staying before any true '--' terminator (not a flag value).
-        args.insert(insert_at, "--dry-run")
-    effective_dry_run = dry_run or passthrough_dry_run
+        args.insert(parsed.terminator_index, "--dry-run")
+    effective_dry_run = dry_run or parsed.dry_run
     code = _run_chezmoi("apply", args)
     if code != 0:
         raise typer.Exit(code)
-    raise typer.Exit(_execute_skills("apply", "sync", dry_run=effective_dry_run))
+    raise typer.Exit(
+        _execute_skills(
+            "apply",
+            "sync",
+            dry_run=effective_dry_run,
+            config_args=parsed.checkout_args,
+        )
+    )
 
 
 @app.command(context_settings=PASSTHROUGH)
@@ -248,26 +303,28 @@ def update(
     """Pull Rig, then apply dotfiles and sync skills once."""
     show_release_notice()
     args = list(context.args)
-    passthrough_dry_run, insert_at = _scan_chezmoi_args(
-        context.args, long_name="--dry-run", short_name="-n", default=False
-    )
-    passthrough_apply, _ = _scan_chezmoi_args(
-        context.args, long_name="--apply", short_name="-a", default=True
-    )
+    parsed = _parse_chezmoi_args(context.args)
     if no_apply:
         # Last among options so a passed-through --apply cannot override it,
         # while staying before any true '--' terminator.
-        args.insert(insert_at, "--apply=false")
+        args.insert(parsed.terminator_index, "--apply=false")
     if dry_run:
         # Last among options so a passed-through --dry-run=false cannot override
         # it, while staying before any true '--' terminator.
-        args.insert(insert_at, "--dry-run")
-    effective_dry_run = dry_run or passthrough_dry_run
-    effective_apply = not no_apply and passthrough_apply
+        args.insert(parsed.terminator_index, "--dry-run")
+    effective_dry_run = dry_run or parsed.dry_run
+    effective_apply = not no_apply and parsed.apply
     code = _run_chezmoi("update", args)
     if code != 0 or not effective_apply:
         raise typer.Exit(code)
-    raise typer.Exit(_execute_skills("update", "sync", dry_run=effective_dry_run))
+    raise typer.Exit(
+        _execute_skills(
+            "update",
+            "sync",
+            dry_run=effective_dry_run,
+            config_args=parsed.checkout_args,
+        )
+    )
 
 
 @app.command()

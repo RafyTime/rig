@@ -1,6 +1,7 @@
 """Delegate dotfile operations to the active chezmoi setup."""
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,9 +41,9 @@ def output(command: str, *args: str, recovery: str = DOCTOR) -> str:
         ) from error
 
 
-def inspect(command: str) -> Checkout:
+def inspect(command: str, *, config_args: Sequence[str] = ()) -> Checkout:
     """Read the active checkout's working tree and destination from chezmoi."""
-    raw = output(command, "dump-config", "--format", "json")
+    raw = output(command, "dump-config", "--format", "json", *config_args)
     try:
         config = json.loads(raw)
         working_tree = config["workingTree"]
