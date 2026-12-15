@@ -1,20 +1,19 @@
-"""Ownership, edge-case, and failure tests through the skills engine reconcile seam."""
+"""Ownership, edge-case, and failure tests through the `rig.skills` module seam."""
 
-import importlib.util
+import io
 import json
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 
-SCRIPT = Path(__file__).parents[1] / "agents" / "skills.py"
-SPEC = importlib.util.spec_from_file_location("rig_skills", SCRIPT)
-assert SPEC and SPEC.loader
-skills = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(skills)
+from rich.console import Console
+
+from rig import report as rig_report
+from rig import skills
 
 
 def make_symlink(link: Path, target: Path, *, target_is_directory: bool = True) -> None:
@@ -34,6 +33,17 @@ def make_junction(link: Path, target: Path) -> None:
     _winapi.CreateJunction(str(target), str(link))
 
 
+def render(report: skills.ReconcileReport) -> tuple[str, str]:
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    rig_report.render_skills_report(
+        report,
+        out=Console(file=out_buf, highlight=False, soft_wrap=True),
+        err=Console(file=err_buf, highlight=False, soft_wrap=True),
+    )
+    return out_buf.getvalue(), err_buf.getvalue()
+
+
 class SkillsTest(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -42,7 +52,7 @@ class SkillsTest(unittest.TestCase):
         self.home = self.base / "home"
         self.repo = self.base / "repo"
         self.repo.mkdir()
-        self.manifest = self.repo / "skills.json"
+        self.manifest = self.repo / "agents" / "skills.json"
         self.root = self.home / ".agents" / "skills"
         self.claude_root = self.home / ".claude" / "skills"
         self.state_file = self.home / ".local" / "state" / "rig" / "skills.json"
@@ -88,16 +98,17 @@ class SkillsTest(unittest.TestCase):
 
     def run_reconcile(
         self,
-        command: str = "sync",
+        command: skills.Command = "sync",
         *,
         fetch=None,
         confirm=None,
+        on_download=None,
         dry_run: bool = False,
         adopt_existing: bool = False,
         only=None,
     ):
         fetch_calls: list[tuple[list[str], str]] = []
-        confirm_calls: list[tuple] = []
+        confirm_calls: list[tuple[skills.PendingRemoval, ...]] = []
         fetch_impl = fetch or self.default_fetch
         confirm_impl = confirm if confirm is not None else (lambda _removals: False)
 
@@ -109,53 +120,89 @@ class SkillsTest(unittest.TestCase):
             confirm_calls.append(tuple(removals))
             return confirm_impl(removals)
 
-        report = skills.reconcile(
-            command,
-            manifest=self.manifest,
-            home=self.home,
-            repo=self.repo,
-            fetcher=recording_fetch,
-            confirm=recording_confirm,
-            dry_run=dry_run,
-            adopt_existing=adopt_existing,
-            only=only,
-        )
+        if command == "sync":
+            report = skills.sync(
+                self.repo,
+                self.home,
+                dry_run=dry_run,
+                adopt_existing=adopt_existing,
+                confirm=recording_confirm,
+                on_download=on_download,
+                fetcher=recording_fetch,
+            )
+        else:
+            report = skills.update(
+                self.repo,
+                self.home,
+                only=only,
+                dry_run=dry_run,
+                confirm=recording_confirm,
+                on_download=on_download,
+                fetcher=recording_fetch,
+            )
         return report, fetch_calls, confirm_calls
 
     def test_missing_installs_existing_sync_is_offline_and_deleted_skill_restores(self):
         report, fetch_calls, _ = self.run_reconcile()
         self.assertEqual(report.exit_code, 0)
-        formatted = skills.format_report(report)
+        stdout, stderr = render(report)
         self.assertEqual(
-            formatted.stdout,
-            (
-                "✅ Skills sync: 1 selected across .agents and .claude; 0 incomplete.",
-                "✅ INSTALLED one",
-                "✅ CLAUDE INSTALLED one",
-            ),
+            stdout.splitlines(),
+            [
+                "Skills sync: 1 selected across .agents and .claude.",
+                "  installed one",
+                "  installed one (.claude)",
+            ],
         )
-        self.assertEqual(formatted.stderr, ())
+        self.assertEqual(stderr, "")
         self.assertEqual(fetch_calls, [(["one"], "owner/pack")])
 
         report, fetch_calls, _ = self.run_reconcile()
         self.assertEqual(report.exit_code, 0)
+        stdout, stderr = render(report)
         self.assertEqual(
-            skills.format_report(report).stdout,
-            ("✅ Skills sync: 1 selected across .agents and .claude; 0 incomplete.",),
+            stdout.splitlines(),
+            ["Skills sync: 1 selected across .agents and .claude; up to date."],
         )
+        self.assertEqual(stderr, "")
         self.assertEqual(fetch_calls, [])
 
         shutil.rmtree(self.root / "one")
         report, fetch_calls, _ = self.run_reconcile()
         self.assertEqual(report.exit_code, 0)
+        stdout, _ = render(report)
         self.assertEqual(
-            skills.format_report(report).stdout,
-            (
-                "✅ Skills sync: 1 selected across .agents and .claude; 0 incomplete.",
-                "✅ INSTALLED one",
-            ),
+            stdout.splitlines(),
+            [
+                "Skills sync: 1 selected across .agents and .claude.",
+                "  installed one",
+            ],
         )
         self.assertEqual(fetch_calls, [(["one"], "owner/pack")])
+
+    def test_on_download_callback_wraps_each_upstream_fetch(self):
+        self.set_manifest({"owner/pack": ["one", "two"], "other/pack": ["three"]})
+        events: list[tuple[str, str, list[str]]] = []
+
+        @contextmanager
+        def track(source: str, names):
+            events.append(("enter", source, list(names)))
+            try:
+                yield
+            finally:
+                events.append(("exit", source, list(names)))
+
+        report, _, _ = self.run_reconcile(on_download=track)
+        self.assertEqual(report.exit_code, 0)
+        self.assertEqual(
+            events,
+            [
+                ("enter", "owner/pack", ["one", "two"]),
+                ("exit", "owner/pack", ["one", "two"]),
+                ("enter", "other/pack", ["three"]),
+                ("exit", "other/pack", ["three"]),
+            ],
+        )
 
     def test_claude_copies_preserve_existing_entries_and_batch_removal(self):
         self.write_skill(self.claude_root / "other")
@@ -226,10 +273,10 @@ class SkillsTest(unittest.TestCase):
         self.assertEqual((self.root / "one" / "SKILL.md").read_text(), "newer")
         self.assertEqual((self.claude_root / "one" / "SKILL.md").read_text(), "newer")
         self.assertEqual(len(fetch_calls), 1)
-        formatted = skills.format_report(report)
-        self.assertIn("✅ UPDATED one", formatted.stdout)
-        self.assertIn("✅ CLAUDE UPDATED one", formatted.stdout)
-        self.assertNotIn("unlisted", "\n".join(formatted.stdout + formatted.stderr))
+        stdout, stderr = render(report)
+        self.assertIn("updated one", stdout)
+        self.assertIn("updated one (.claude)", stdout)
+        self.assertNotIn("unlisted", stdout + stderr)
         self.assertTrue((self.root / "unlisted" / "SKILL.md").exists())
 
     def test_claude_local_edits_survive_shared_update(self):
@@ -252,7 +299,7 @@ class SkillsTest(unittest.TestCase):
         shutil.rmtree(self.claude_root / "one")
         self.claude_state_file.unlink()
         make_symlink(self.claude_root / "one", self.root / "one")
-        # Blocking the atomic temp file forces save_json to fail with OSError.
+        # Blocking the atomic temp file forces _save_json to fail with OSError.
         self.claude_state_file.with_suffix(".tmp").mkdir(parents=True)
 
         report, _, _ = self.run_reconcile()
@@ -287,12 +334,12 @@ class SkillsTest(unittest.TestCase):
 
         report, _, _ = self.run_reconcile("update")
         self.assertEqual(report.exit_code, 0)
-        formatted = skills.format_report(report)
+        stdout, stderr = render(report)
         self.assertEqual(
-            formatted.stdout,
-            ("✅ Skills update: 1 selected across .agents and .claude; 0 incomplete.",),
+            stdout.splitlines(),
+            ["Skills update: 1 selected across .agents and .claude; up to date."],
         )
-        self.assertEqual(formatted.stderr, ())
+        self.assertEqual(stderr, "")
         self.assertEqual(
             [(o.destination, o.skill, o.action) for o in report.outcomes],
             [(".agents", "one", "unchanged"), (".claude", "one", "ok")],
@@ -333,14 +380,14 @@ class SkillsTest(unittest.TestCase):
 
         report, _, _ = self.run_reconcile(fetch=failing_fetch)
         self.assertEqual(report.exit_code, 1)
-        formatted = skills.format_report(report)
-        stdout = "\n".join(formatted.stdout)
-        stderr = "\n".join(formatted.stderr)
-        self.assertIn("⚠️ Skills sync:", stdout)
-        self.assertIn("✅ INSTALLED two", stdout)
-        self.assertIn("✅ CLAUDE INSTALLED two", stdout)
-        self.assertNotIn("ERROR", stdout)
-        self.assertIn("ERROR remote:owner/pack", stderr)
+        stdout, stderr = render(report)
+        self.assertIn(
+            "Skills sync: 2 selected across .agents and .claude; 1 incomplete.", stdout
+        )
+        self.assertIn("installed two", stdout)
+        self.assertIn("installed two (.claude)", stdout)
+        self.assertNotIn("error", stdout.lower())
+        self.assertIn("error remote:owner/pack", stderr)
         self.assertIn("Upstream unavailable", stderr)
         self.assertNotIn("\x1b[", stderr)
 
@@ -369,7 +416,8 @@ class SkillsTest(unittest.TestCase):
         self.set_manifest({"someone/else": ["one"]})
         report, _, _ = self.run_reconcile()
         self.assertEqual(report.exit_code, 1)
-        self.assertIn("source changed", "\n".join(skills.format_report(report).stderr))
+        _, stderr = render(report)
+        self.assertIn("source changed", stderr)
 
     def test_custom_source_changes_refresh_but_local_edits_conflict(self):
         custom = self.write_skill(self.repo / "custom" / "mine")
@@ -401,9 +449,9 @@ class SkillsTest(unittest.TestCase):
         (custom / "SKILL.md").write_text("new custom contents", encoding="utf-8")
         report, fetch_calls, _ = self.run_reconcile(dry_run=True)
         self.assertEqual(report.exit_code, 0)
-        output = "\n".join(skills.format_report(report).stdout)
-        self.assertIn("📋 WOULD UPDATE mine", output)
-        self.assertIn("📋 CLAUDE WOULD UPDATE mine", output)
+        stdout, _ = render(report)
+        self.assertIn("would update mine", stdout)
+        self.assertIn("would update mine (.claude)", stdout)
         self.assertEqual(fetch_calls, [])
         self.assertEqual((self.root / "mine" / "SKILL.md").read_text(), "original")
         self.assertEqual(
@@ -414,12 +462,10 @@ class SkillsTest(unittest.TestCase):
         target = self.write_skill(self.claude_root / "one", "independent")
         report, fetch_calls, _ = self.run_reconcile(dry_run=True)
         self.assertEqual(report.exit_code, 1)
-        formatted = skills.format_report(report)
-        self.assertIn(
-            "❌ CLAUDE ERROR one: unmanaged installation", "\n".join(formatted.stderr)
-        )
-        self.assertNotIn("CLAUDE WOULD INSTALL one", "\n".join(formatted.stdout))
-        self.assertNotIn("CLAUDE ERROR", "\n".join(formatted.stdout))
+        stdout, stderr = render(report)
+        self.assertIn("error one (.claude): unmanaged installation", stderr)
+        self.assertNotIn("would install one (.claude)", stdout)
+        self.assertNotIn("error", stdout.lower())
         self.assertEqual(fetch_calls, [])
         self.assertEqual((target / "SKILL.md").read_text(), "independent")
         self.assertFalse(self.root.exists())
@@ -495,27 +541,40 @@ class SkillsTest(unittest.TestCase):
     def test_dry_run_does_not_download_create_state_or_remove(self):
         report, fetch_calls, confirm_calls = self.run_reconcile(dry_run=True)
         self.assertEqual(report.exit_code, 0)
-        output = "\n".join(skills.format_report(report).stdout)
-        self.assertIn("📋 Skills sync plan:", output)
-        self.assertIn("📋 WOULD INSTALL one", output)
-        self.assertIn("📋 CLAUDE WOULD INSTALL one", output)
+        stdout, _ = render(report)
+        self.assertIn("Skills sync plan:", stdout)
+        self.assertIn("would install one", stdout)
+        self.assertIn("would install one (.claude)", stdout)
         self.assertEqual(fetch_calls, [])
         self.assertEqual(confirm_calls, [])
         self.assertFalse(self.home.exists())
 
+    def test_missing_manifest_raises_skills_error(self):
+        self.manifest.unlink()
+        with self.assertRaisesRegex(skills.SkillsError, "skill selection manifest"):
+            self.run_reconcile()
+
     def test_duplicate_names_and_escaping_custom_paths_rejected(self):
         self.set_manifest({"a/b": ["one"], "c/d": ["ONE"]})
-        with self.assertRaises(ValueError):
+        with self.assertRaises(skills.SkillsError):
             self.run_reconcile()
 
         self.set_manifest({"./../escape": ["one"]})
-        with self.assertRaises(ValueError):
+        with self.assertRaises(skills.SkillsError):
             self.run_reconcile()
 
     def test_state_version_must_be_integer_one(self):
         for version in (True, 1.0):
             self.write_json(self.state_file, {"version": version, "skills": {}})
-            with self.assertRaisesRegex(ValueError, "invalid local state"):
+            with self.assertRaisesRegex(skills.SkillsError, "invalid local state"):
+                self.run_reconcile()
+
+    def test_malformed_legacy_skill_lock_raises_skills_error(self):
+        for payload in ({"skills": ["not-a-dict"]}, {"version": 1}):
+            self.write_json(self.home / ".agents" / ".skill-lock.json", payload)
+            with self.assertRaisesRegex(
+                skills.SkillsError, "invalid legacy skill lock"
+            ):
                 self.run_reconcile()
 
     def test_update_rolls_back_when_state_write_fails(self):
@@ -554,10 +613,8 @@ class SkillsTest(unittest.TestCase):
 
         report, _, _ = self.run_reconcile("update", fetch=concurrent_edit)
         self.assertEqual(report.exit_code, 1)
-        self.assertIn(
-            "changed during download",
-            "\n".join(skills.format_report(report).stderr),
-        )
+        _, stderr = render(report)
+        self.assertIn("changed during download", stderr)
         self.assertEqual(
             (self.root / "one" / "SKILL.md").read_text(), "edited during fetch"
         )
@@ -618,10 +675,8 @@ class SkillsTest(unittest.TestCase):
         self.assertEqual(
             (self.root / "one" / "SKILL.md").read_text(), "edited during prompt"
         )
-        self.assertIn(
-            "changed during confirmation",
-            "\n".join(skills.format_report(report).stderr),
-        )
+        _, stderr = render(report)
+        self.assertIn("changed during confirmation", stderr)
 
     def test_partial_modification_excludes_modified_destination_from_removal_batch(
         self,
@@ -647,7 +702,9 @@ class SkillsTest(unittest.TestCase):
                     shutil.rmtree(self.home)
                 root.parent.mkdir(parents=True, exist_ok=True)
                 make_symlink(root, self.base / "missing-target")
-                with self.assertRaisesRegex(ValueError, "linked .* skills root"):
+                with self.assertRaisesRegex(
+                    skills.SkillsError, "linked .* skills root"
+                ):
                     self.run_reconcile()
 
     def test_broken_windows_junction_at_skills_root_rejected_for_both_destinations(
@@ -662,7 +719,9 @@ class SkillsTest(unittest.TestCase):
                 root.parent.mkdir(parents=True, exist_ok=True)
                 make_junction(root, target)
                 target.rmdir()
-                with self.assertRaisesRegex(ValueError, "linked .* skills root"):
+                with self.assertRaisesRegex(
+                    skills.SkillsError, "linked .* skills root"
+                ):
                     self.run_reconcile()
 
     def test_broken_windows_junction_on_skill_detected_identically_in_both_destinations(
@@ -725,28 +784,6 @@ class SkillsTest(unittest.TestCase):
         }
         self.assertEqual(error_dests, {".agents", ".claude"})
 
-    def run_cli(
-        self, *extra_args: str, input_text: str | None = None
-    ) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [
-                sys.executable,
-                str(SCRIPT),
-                *extra_args,
-                "--manifest",
-                str(self.manifest),
-                "--home",
-                str(self.home),
-            ],
-            input=input_text,
-            env=dict(os.environ, PYTHONIOENCODING="utf-8"),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-
     def test_root_replaced_with_junction_during_confirmation_is_preserved(self):
         self.assertEqual(self.run_reconcile()[0].exit_code, 0)
         outside = self.base / "outside-skills"
@@ -762,18 +799,17 @@ class SkillsTest(unittest.TestCase):
         self.assertEqual(len(confirm_calls), 1)
         self.assertEqual(report.exit_code, 1)
         self.assertTrue((outside / "one" / "SKILL.md").is_file())
-        self.assertIn(
-            "changed during confirmation",
-            "\n".join(skills.format_report(report).stderr),
-        )
+        _, stderr = render(report)
+        self.assertIn("changed during confirmation", stderr)
 
-    def test_unattended_cli_run_preserves_pending_removals_and_exits_nonzero(self):
+    def test_default_confirm_preserves_pending_removals_and_exits_nonzero(self):
         self.assertEqual(self.run_reconcile()[0].exit_code, 0)
         self.set_manifest()
-        result = self.run_cli("sync", input_text="")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("REMOVE pending: one", result.stdout)
-        self.assertIn("CLAUDE REMOVE pending: one", result.stdout)
+        report = skills.sync(self.repo, self.home, fetcher=self.default_fetch)
+        self.assertEqual(report.exit_code, 1)
+        stdout, _ = render(report)
+        self.assertIn("pending removal one", stdout)
+        self.assertIn("pending removal one (.claude)", stdout)
         self.assertTrue((self.root / "one").is_dir())
         self.assertTrue((self.claude_root / "one").is_dir())
 
@@ -787,16 +823,16 @@ class SkillsTest(unittest.TestCase):
 
         adopted_report, _, _ = self.run_reconcile(adopt_existing=True)
         self.assertEqual(adopted_report.exit_code, 0)
-        adopted_stdout = skills.format_report(adopted_report).stdout
-        self.assertIn("✅ ADOPTED one", adopted_stdout)
-        self.assertIn("✅ CLAUDE ADOPTED one", adopted_stdout)
+        adopted_stdout, _ = render(adopted_report)
+        self.assertIn("adopted one", adopted_stdout)
+        self.assertIn("adopted one (.claude)", adopted_stdout)
 
         self.set_manifest()
         removed_report, _, _ = self.run_reconcile(confirm=lambda _: True)
         self.assertEqual(removed_report.exit_code, 0)
-        removed_stdout = skills.format_report(removed_report).stdout
-        self.assertIn("✅ REMOVED one", removed_stdout)
-        self.assertIn("✅ CLAUDE REMOVED one", removed_stdout)
+        removed_stdout, _ = render(removed_report)
+        self.assertIn("removed one", removed_stdout)
+        self.assertIn("removed one (.claude)", removed_stdout)
 
     def test_non_dry_run_reports_migrated_mutation(self):
         self.write_skill(self.root / "one")
@@ -809,7 +845,8 @@ class SkillsTest(unittest.TestCase):
 
         report, _, _ = self.run_reconcile(adopt_existing=True)
         self.assertEqual(report.exit_code, 0)
-        self.assertIn("✅ CLAUDE MIGRATED one", skills.format_report(report).stdout)
+        stdout, _ = render(report)
+        self.assertIn("migrated one (.claude)", stdout)
 
     def test_update_dry_run_distinguishes_outdated_from_current_without_writing(self):
         self.set_manifest({"owner/pack": ["one", "two"]})
@@ -829,11 +866,10 @@ class SkillsTest(unittest.TestCase):
         )
         self.assertEqual(report.exit_code, 0)
         self.assertEqual(fetch_calls, [(["one", "two"], "owner/pack")])
-        formatted = skills.format_report(report)
-        self.assertEqual(formatted.stderr, ())
-        stdout = "\n".join(formatted.stdout)
-        self.assertIn("📋 WOULD UPDATE one", stdout)
-        self.assertIn("📋 CLAUDE WOULD UPDATE one", stdout)
+        stdout, stderr = render(report)
+        self.assertEqual(stderr, "")
+        self.assertIn("would update one", stdout)
+        self.assertIn("would update one (.claude)", stdout)
         self.assertNotIn("two", stdout)
         self.assertEqual((self.root / "one" / "SKILL.md").read_text(), "original")
         self.assertEqual(
@@ -854,16 +890,14 @@ class SkillsTest(unittest.TestCase):
         report, _, _ = self.run_reconcile("update", dry_run=True, fetch=flaky_upstream)
         self.assertEqual(report.exit_code, 1)
         self.assertEqual(report.failures, ("one",))
-        formatted = skills.format_report(report)
-        stdout = "\n".join(formatted.stdout)
-        stderr = "\n".join(formatted.stderr)
-        self.assertIn("⚠️ UNVERIFIED one (upstream check failed)", stdout)
-        self.assertIn("⚠️ CLAUDE UNVERIFIED one (upstream check failed)", stdout)
+        stdout, stderr = render(report)
+        self.assertIn("unverified one (upstream check failed)", stdout)
+        self.assertIn("unverified one (.claude) (upstream check failed)", stdout)
         self.assertNotIn("exited with status", stdout)
-        self.assertNotIn("WOULD UPDATE one", stdout)
-        self.assertIn("📋 WOULD UPDATE two", stdout)
-        self.assertIn("📋 CLAUDE WOULD UPDATE two", stdout)
-        self.assertIn("ERROR remote:owner/pack", stderr)
+        self.assertNotIn("would update one", stdout)
+        self.assertIn("would update two", stdout)
+        self.assertIn("would update two (.claude)", stdout)
+        self.assertIn("error remote:owner/pack", stderr)
         self.assertIn("offline", stderr)
         self.assertEqual((self.root / "two" / "SKILL.md").read_text(), "original")
 
@@ -871,10 +905,10 @@ class SkillsTest(unittest.TestCase):
         self.set_manifest({"./custom": ["missing"]})
         report, _, _ = self.run_reconcile("update", dry_run=True)
         self.assertEqual(report.exit_code, 1)
-        formatted = skills.format_report(report)
-        self.assertNotIn("WOULD INSTALL", "\n".join(formatted.stdout))
-        self.assertNotIn("WOULD UPDATE", "\n".join(formatted.stdout))
-        self.assertIn("ERROR missing", "\n".join(formatted.stderr))
+        stdout, stderr = render(report)
+        self.assertNotIn("would install", stdout)
+        self.assertNotIn("would update", stdout)
+        self.assertIn("error missing", stderr)
 
     def test_update_filters_to_named_skills_without_touching_others_or_proposing_removals(
         self,
@@ -916,40 +950,23 @@ class SkillsTest(unittest.TestCase):
         self.write_skill(self.root / "unlisted")
 
         with self.assertRaisesRegex(
-            ValueError, "unknown or unselected skills: missing, unlisted"
+            skills.SkillsError, "unknown or unselected skills: missing, unlisted"
         ):
             self.run_reconcile("update", only=["one", "missing", "unlisted"])
 
-        result = self.run_cli("update", "missing")
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stdout, "")
-        self.assertIn("unknown or unselected skill: missing", result.stderr)
-
-    def test_sync_rejects_skill_filter(self):
-        with self.assertRaisesRegex(ValueError, "only supported with `update`"):
-            self.run_reconcile("sync", only=["one"])
-
-        result = self.run_cli("sync", "one")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("update", result.stderr)
-
-    def test_cli_routes_per_skill_errors_to_stderr(self):
-        self.write_skill(self.root / "one", "unmanaged")
-        result = self.run_cli("sync")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("⚠️ Skills sync:", result.stdout)
-        self.assertNotIn("ERROR", result.stdout)
-        self.assertIn("❌ ERROR one: unmanaged installation", result.stderr)
-
-    def test_concurrent_writer_lock_is_preserved(self):
+    def test_concurrent_writer_lock_is_preserved_and_dry_run_ignores_it(self):
         lock = self.state_file.with_suffix(".lock")
         lock.parent.mkdir(parents=True)
         lock.write_text("another process", encoding="utf-8")
-        result = self.run_cli("sync")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("stale lock", result.stderr)
+
+        with self.assertRaisesRegex(skills.SkillsError, "stale lock"):
+            self.run_reconcile()
         self.assertEqual(lock.read_text(), "another process")
         self.assertFalse(self.root.exists())
+
+        dry_report, _, _ = self.run_reconcile(dry_run=True)
+        self.assertEqual(dry_report.exit_code, 0)
+        self.assertEqual(lock.read_text(), "another process")
 
 
 if __name__ == "__main__":

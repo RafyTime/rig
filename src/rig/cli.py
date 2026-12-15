@@ -1,6 +1,8 @@
 """Command parsing and dispatch for the rig CLI."""
 
 import shutil
+from collections.abc import Sequence
+from contextlib import AbstractContextManager
 from importlib.metadata import version
 from typing import Annotated
 
@@ -8,7 +10,7 @@ import typer
 
 from rig import bootstrap, chezmoi, release, tools
 from rig import skills as skills_engine
-from rig.report import errors, fail
+from rig.report import errors, fail, render_skills_report
 
 app = typer.Typer(
     help="Manage your Rig setup across devices.",
@@ -140,13 +142,66 @@ def init(
     raise typer.Exit(code)
 
 
-def delegate_to_skills_engine(command: str, flags: list[str]) -> None:
-    show_release_notice()
+def confirm_skill_removals(removals: Sequence[skills_engine.PendingRemoval]) -> bool:
+    if not release.interactive():
+        return False
+    by_skill: dict[str, list[str]] = {}
+    for item in removals:
+        by_skill.setdefault(item.skill, []).append(item.destination)
+    summary = ", ".join(
+        f"{name} ({', '.join(dests)})" for name, dests in sorted(by_skill.items())
+    )
+    errors.print(f"Pending removal: {summary}")
     try:
-        code = skills_engine.run_engine(command, *flags)
-    except (tools.DependencyError, chezmoi.ChezmoiError) as error:
+        return typer.confirm("Remove these managed skills?", default=False, err=True)
+    except typer.Abort:
+        return False
+
+
+def download_status(
+    source: str, names: Sequence[str]
+) -> AbstractContextManager[object]:
+    label = names[0] if len(names) == 1 else f"{len(names)} skills"
+    return errors.status(f"Downloading {label} from {source}...")
+
+
+def run_skills(
+    command: skills_engine.Command,
+    *,
+    dry_run: bool = False,
+    adopt_existing: bool = False,
+    only: list[str] | None = None,
+) -> None:
+    show_release_notice()
+    name = f"skills {command}"
+    try:
+        checkout = chezmoi.inspect(name)
+        if command == "sync":
+            report = skills_engine.sync(
+                checkout.working_tree,
+                checkout.dest_dir,
+                dry_run=dry_run,
+                adopt_existing=adopt_existing,
+                confirm=confirm_skill_removals,
+                on_download=download_status,
+            )
+        else:
+            report = skills_engine.update(
+                checkout.working_tree,
+                checkout.dest_dir,
+                only=only,
+                dry_run=dry_run,
+                confirm=confirm_skill_removals,
+                on_download=download_status,
+            )
+    except (
+        tools.DependencyError,
+        chezmoi.ChezmoiError,
+        skills_engine.SkillsError,
+    ) as error:
         fail(error)
-    raise typer.Exit(code)
+    render_skills_report(report)
+    raise typer.Exit(report.exit_code)
 
 
 @skills_app.command("sync")
@@ -165,12 +220,7 @@ def skills_sync(
     ] = False,
 ) -> None:
     """Install missing selections and refresh custom skills; keep downloaded versions."""
-    flags = []
-    if dry_run:
-        flags.append("--dry-run")
-    if adopt_existing:
-        flags.append("--adopt-existing")
-    delegate_to_skills_engine("sync", flags)
+    run_skills("sync", dry_run=dry_run, adopt_existing=adopt_existing)
 
 
 @skills_app.command("update")
@@ -189,10 +239,7 @@ def skills_update(
     ] = False,
 ) -> None:
     """Refresh selected downloaded skills from upstream."""
-    flags = ["--dry-run"] if dry_run else []
-    if skills:
-        flags.extend(["--", *skills])
-    delegate_to_skills_engine("update", flags)
+    run_skills("update", dry_run=dry_run, only=skills or None)
 
 
 @self_app.command("update")

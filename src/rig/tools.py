@@ -6,16 +6,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-type Tool = Literal["chezmoi", "uv"]
+type Tool = Literal["chezmoi", "uv", "bunx"]
 
 INSTALL_URL: dict[Tool, str] = {
     "chezmoi": "https://www.chezmoi.io/install/",
     "uv": "https://docs.astral.sh/uv/getting-started/installation/",
+    "bunx": "https://bun.sh/docs/installation",
 }
 
 DEFAULT_PURPOSE: dict[Tool, str] = {
     "chezmoi": "to manage dotfiles",
     "uv": "to run the skills engine",
+    "bunx": "to download skills",
 }
 
 
@@ -66,11 +68,26 @@ def launch(
     argv: list[str],
     *,
     capture: bool = False,
+    merge_stderr: bool = False,
     env: dict[str, str] | None = None,
+    cwd: Path | None = None,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run a tool `find` located, reporting a failed start as a DependencyError."""
+    if merge_stderr and not capture:
+        raise ValueError("merge_stderr requires capture=True")
+    stdout = subprocess.PIPE if capture else None
+    stderr = subprocess.STDOUT if merge_stderr else subprocess.PIPE if capture else None
     try:
-        return subprocess.run(argv, capture_output=capture, env=env, check=False)
+        return subprocess.run(
+            argv,
+            stdout=stdout,
+            stderr=stderr,
+            env=env,
+            cwd=cwd,
+            timeout=timeout,
+            check=False,
+        )
     except OSError as error:
         raise DependencyError(
             f"{_caller(command)} could not start {tool} at {argv[0]}: {error}. "

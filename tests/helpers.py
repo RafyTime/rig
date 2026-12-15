@@ -17,6 +17,10 @@ REPO = Path(__file__).parents[1]
 COLOR_OVERRIDES = {"FORCE_COLOR", "PY_COLORS", "GITHUB_ACTIONS"}
 
 # CI provisions both tools, so a missing one fails there instead of skipping.
+needs_chezmoi = pytest.mark.skipif(
+    not (os.environ.get("CI") or shutil.which("chezmoi")),
+    reason="chezmoi required",
+)
 needs_chezmoi_and_uv = pytest.mark.skipif(
     not (os.environ.get("CI") or (shutil.which("chezmoi") and shutil.which("uv"))),
     reason="chezmoi and uv required",
@@ -50,7 +54,10 @@ for name in names:
 
 
 def rig(
-    *args: str, cwd: Path | None = None, env: dict[str, str] | None = None
+    *args: str,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    input_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run the `rig` CLI as a subprocess with color overrides stripped."""
     environment = {
@@ -62,6 +69,7 @@ def rig(
         [sys.executable, "-m", "rig", *args],
         cwd=cwd,
         env=environment,
+        input=input_text,
         capture_output=True,
         encoding="utf-8",
         errors="replace",

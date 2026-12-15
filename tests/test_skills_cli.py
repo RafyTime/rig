@@ -1,21 +1,20 @@
 """Run `rig skills` against a temporary checkout, home, and fake skill downloads.
 
-Detailed reconciliation rules live in test_skills.py; these tests check that the
-commands reach the active checkout's engine and keep its behavior.
+Detailed reconciliation rules live in test_skills.py; these tests check the public
+CLI subprocess seam: chezmoi inspection, native execution without uv, Rich output,
+confirmation prompts, and error reporting.
 """
 
 import json
 import os
-import shutil
 from pathlib import Path
 
 import pytest
 from helpers import (
-    REPO,
     fake_bunx,
     fake_python_tool,
     fake_tool,
-    needs_chezmoi_and_uv,
+    needs_chezmoi,
     read_downloads,
     rig,
     write_upstream_skill,
@@ -26,9 +25,13 @@ class Device:
     def __init__(self, base: Path):
         self.checkout, self.home, self.cwd = base / "rig", base / "home", base / "cwd"
         self.tools = base / "tools"
-        for directory in (self.cwd, self.tools, self.checkout / "home"):
+        for directory in (
+            self.cwd,
+            self.tools,
+            self.checkout / "agents",
+            self.checkout / "home",
+        ):
             directory.mkdir(parents=True)
-        shutil.copy2(REPO / "agents/skills.py", self.make(self.checkout / "agents"))
         (self.checkout / ".chezmoiroot").write_text("home\n")
         config = self.make(self.home / ".config/chezmoi") / "chezmoi.json"
         config.write_text(
@@ -45,7 +48,6 @@ class Device:
         self.env.update(
             HOME=str(self.home),
             USERPROFILE=str(self.home),
-            UV_CACHE_DIR=str(base / "uv"),
             PATH=os.pathsep.join([str(self.tools), os.environ["PATH"]]),
         )
 
@@ -78,8 +80,19 @@ class Device:
     def downloads(self) -> list[list[str]]:
         return read_downloads(self.tools)
 
-    def rig(self, *args: str):
-        return rig("skills", *args, cwd=self.cwd, env=self.env)
+    def rig(
+        self,
+        *args: str,
+        env: dict[str, str] | None = None,
+        input_text: str | None = None,
+    ):
+        return rig(
+            "skills",
+            *args,
+            cwd=self.cwd,
+            env=self.env if env is None else env,
+            input_text=input_text,
+        )
 
 
 @pytest.fixture
@@ -87,7 +100,18 @@ def device(tmp_path: Path) -> Device:
     return Device(tmp_path)
 
 
-@needs_chezmoi_and_uv
+def _fake_chezmoi_config(tools: Path, checkout: Path, dest: Path) -> None:
+    fake_python_tool(
+        tools,
+        "chezmoi",
+        "import json, sys\n"
+        'if sys.argv[1:] != ["dump-config", "--format", "json"]:\n'
+        '    sys.exit(f"unexpected args: {sys.argv[1:]}")\n'
+        f'print(json.dumps({{"workingTree": {str(checkout)!r}, "destDir": {str(dest)!r}}}))\n',
+    )
+
+
+@needs_chezmoi
 def test_sync_restores_missing_selections_and_refreshes_custom_but_keeps_downloads(
     device: Device,
 ):
@@ -98,11 +122,23 @@ def test_sync_restores_missing_selections_and_refreshes_custom_but_keeps_downloa
     first = device.rig("sync")
 
     assert first.returncode == 0, first.stdout + first.stderr
-    assert "Skills sync: 2 selected" in first.stdout
-    assert "INSTALLED one" in first.stdout
-    assert "INSTALLED mine" in first.stdout
+    assert first.stderr == ""
+    assert "\x1b[" not in first.stdout
+    assert "Skills sync: 2 selected across .agents and .claude." in first.stdout
+    assert "installed one" in first.stdout
+    assert "installed one (.claude)" in first.stdout
+    assert "installed mine" in first.stdout
+    assert "INSTALLED" not in first.stdout
     assert device.installed("one") == device.installed("one", ".claude") == "one v1"
     assert device.installed("mine") == "mine v1"
+
+    noop = device.rig("sync")
+
+    assert noop.returncode == 0, noop.stdout + noop.stderr
+    assert noop.stdout.splitlines() == [
+        "Skills sync: 2 selected across .agents and .claude; up to date."
+    ]
+    assert noop.stderr == ""
 
     device.select(["one", "two"], ["mine"])
     device.upstream("one", "one v2")
@@ -112,8 +148,8 @@ def test_sync_restores_missing_selections_and_refreshes_custom_but_keeps_downloa
     second = device.rig("sync")
 
     assert second.returncode == 0, second.stdout + second.stderr
-    assert "INSTALLED two" in second.stdout
-    assert "UPDATED mine" in second.stdout
+    assert "installed two" in second.stdout
+    assert "updated mine" in second.stdout
     assert "one" not in second.stdout
     assert device.installed("one") == "one v1"
     assert device.installed("two") == "two v1"
@@ -121,7 +157,7 @@ def test_sync_restores_missing_selections_and_refreshes_custom_but_keeps_downloa
     assert device.downloads() == [["one"], ["two"]]
 
 
-@needs_chezmoi_and_uv
+@needs_chezmoi
 def test_update_refreshes_selected_downloads_and_keeps_ownership_protections(
     device: Device,
 ):
@@ -138,19 +174,20 @@ def test_update_refreshes_selected_downloads_and_keeps_ownership_protections(
     result = device.rig("update")
 
     assert result.returncode == 1
-    assert "1 incomplete" in result.stdout
-    assert "UPDATED one" in result.stdout
-    assert "CLAUDE UPDATED one" in result.stdout
-    assert "UPDATED two" in result.stdout
-    assert "ERROR" not in result.stdout
-    assert "CLAUDE ERROR two: local edits detected" in result.stderr
+    assert "1 incomplete." in result.stdout
+    assert "updated one" in result.stdout
+    assert "updated one (.claude)" in result.stdout
+    assert "updated two" in result.stdout
+    assert "error" not in result.stdout.lower()
+    assert "error two (.claude): local edits detected" in result.stderr
+    assert "\x1b[" not in result.stdout + result.stderr
     assert device.installed("one") == device.installed("one", ".claude") == "one v2"
     assert device.installed("two") == "two v2"
     assert device.installed("two", ".claude") == "local edit"
     assert unlisted.read_text() == "mine"
 
 
-@needs_chezmoi_and_uv
+@needs_chezmoi
 def test_update_filters_to_named_skills_and_rejects_unknown(device: Device):
     device.select(["one", "two"], [])
     device.upstream("one", "one v1")
@@ -162,8 +199,8 @@ def test_update_filters_to_named_skills_and_rejects_unknown(device: Device):
     targeted = device.rig("update", "one")
 
     assert targeted.returncode == 0, targeted.stdout + targeted.stderr
-    assert "UPDATED one" in targeted.stdout
-    assert "CLAUDE UPDATED one" in targeted.stdout
+    assert "updated one" in targeted.stdout
+    assert "updated one (.claude)" in targeted.stdout
     assert "two" not in targeted.stdout
     assert device.installed("one") == device.installed("one", ".claude") == "one v2"
     assert device.installed("two") == device.installed("two", ".claude") == "two v1"
@@ -173,11 +210,12 @@ def test_update_filters_to_named_skills_and_rejects_unknown(device: Device):
 
     assert unknown.returncode == 1
     assert unknown.stdout == ""
-    assert "unknown or unselected skill: nope" in unknown.stderr
+    assert "Error: unknown or unselected skill: nope" in unknown.stderr
+    assert "\x1b[" not in unknown.stderr
     assert device.downloads() == [["one", "two"], ["one"]]
 
 
-@needs_chezmoi_and_uv
+@needs_chezmoi
 def test_dry_runs_plan_without_modifying_installed_copies(device: Device):
     device.select(["one", "two"], [])
     device.upstream("one", "one v1")
@@ -186,8 +224,10 @@ def test_dry_runs_plan_without_modifying_installed_copies(device: Device):
     sync_plan = device.rig("sync", "--dry-run")
 
     assert sync_plan.returncode == 0, sync_plan.stdout + sync_plan.stderr
-    assert "WOULD INSTALL one" in sync_plan.stdout
-    assert "WOULD INSTALL two" in sync_plan.stdout
+    assert "Skills sync plan:" in sync_plan.stdout
+    assert "would install one" in sync_plan.stdout
+    assert "would install two" in sync_plan.stdout
+    assert "WOULD" not in sync_plan.stdout
     assert device.downloads() == []
     assert not (device.home / ".agents").exists()
     assert not (device.home / ".local").exists()
@@ -198,14 +238,15 @@ def test_dry_runs_plan_without_modifying_installed_copies(device: Device):
     update_plan = device.rig("update", "--dry-run")
 
     assert update_plan.returncode == 0, update_plan.stdout + update_plan.stderr
-    assert "WOULD UPDATE one" in update_plan.stdout
-    assert "CLAUDE WOULD UPDATE one" in update_plan.stdout
+    assert "Skills update plan:" in update_plan.stdout
+    assert "would update one" in update_plan.stdout
+    assert "would update one (.claude)" in update_plan.stdout
     assert "two" not in update_plan.stdout
     assert device.installed("one") == device.installed("one", ".claude") == "one v1"
     assert device.installed("two") == device.installed("two", ".claude") == "two v1"
 
 
-@needs_chezmoi_and_uv
+@needs_chezmoi
 def test_sync_adopts_matching_existing_copies_only_when_asked(device: Device):
     device.select([], ["mine"])
     device.custom("mine", "mine v1")
@@ -217,33 +258,56 @@ def test_sync_adopts_matching_existing_copies_only_when_asked(device: Device):
     plan = device.rig("sync", "--adopt-existing", "--dry-run")
 
     assert refused.returncode == 1
-    assert "ERROR" not in refused.stdout
+    assert "error" not in refused.stdout.lower()
     assert "unmanaged installation" in refused.stderr
     assert plan.returncode == 0, plan.stdout + plan.stderr
-    assert "WOULD ADOPT mine" in plan.stdout
+    assert "would adopt mine" in plan.stdout
     assert not (device.home / ".local/state/rig/skills.json").exists()
 
     adopted = device.rig("sync", "--adopt-existing")
 
     assert adopted.returncode == 0, adopted.stdout + adopted.stderr
-    assert "ADOPTED mine" in adopted.stdout
-    assert "CLAUDE ADOPTED mine" in adopted.stdout
+    assert "adopted mine" in adopted.stdout
+    assert "adopted mine (.claude)" in adopted.stdout
     assert device.rig("sync").returncode == 0
 
 
-@pytest.mark.parametrize(
-    ("present", "missing", "hint"),
-    [
-        ([], "chezmoi", "Run rig init to install it"),
-        (["chezmoi"], "uv", "https://docs.astral.sh/uv/"),
-    ],
-)
-def test_missing_dependency_stops_with_plain_recovery_step(
-    tmp_path: Path, present: list[str], missing: str, hint: str
+@needs_chezmoi
+def test_pending_removals_preserve_when_unattended_or_declined_and_remove_when_confirmed(
+    device: Device,
 ):
-    for tool in present:
-        fake_tool(tmp_path, tool)
+    device.select([], ["mine"])
+    device.custom("mine", "mine v1")
+    assert device.rig("sync").returncode == 0
 
+    device.select([], [])
+    unattended = device.rig("sync", input_text="")
+
+    assert unattended.returncode == 1
+    assert "pending removal mine" in unattended.stdout
+    assert "pending removal mine (.claude)" in unattended.stdout
+    assert device.installed("mine") == "mine v1"
+    assert device.installed("mine", ".claude") == "mine v1"
+
+    interactive_env = dict(device.env, TTY_INTERACTIVE="1")
+    declined = device.rig("sync", env=interactive_env, input_text="n\n")
+
+    assert declined.returncode == 1
+    assert "Remove these managed skills?" in declined.stderr
+    assert "pending removal mine" in declined.stdout
+    assert device.installed("mine") == "mine v1"
+
+    confirmed = device.rig("sync", env=interactive_env, input_text="y\n")
+
+    assert confirmed.returncode == 0, confirmed.stdout + confirmed.stderr
+    assert "Remove these managed skills?" in confirmed.stderr
+    assert "removed mine" in confirmed.stdout
+    assert "removed mine (.claude)" in confirmed.stdout
+    assert device.installed("mine") is None
+    assert device.installed("mine", ".claude") is None
+
+
+def test_missing_chezmoi_stops_with_plain_recovery_step(tmp_path: Path):
     # An empty home, so a chezmoi installed by `rig init` cannot satisfy rig.
     home = str(tmp_path / "home")
     result = rig(
@@ -254,14 +318,147 @@ def test_missing_dependency_stops_with_plain_recovery_step(
 
     assert result.returncode == 1
     assert result.stdout == ""
-    assert f"rig skills sync needs {missing}" in result.stderr
-    assert hint in result.stderr
+    assert "Error: rig skills sync needs chezmoi" in result.stderr
+    assert "Run rig init to install it" in result.stderr
     assert "\x1b[" not in result.stderr
+
+
+def test_missing_bunx_during_download_stops_with_dependency_error_and_install_url(
+    tmp_path: Path,
+):
+    tools = tmp_path / "bin"
+    checkout = tmp_path / "checkout"
+    dest = tmp_path / "dest"
+    tools.mkdir()
+    (checkout / "agents" / "skills" / "mine").mkdir(parents=True)
+    (checkout / "agents" / "skills" / "mine" / "SKILL.md").write_text("custom v1")
+    dest.mkdir()
+    (checkout / "agents" / "skills.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "sources": [
+                    {"source": "./agents/skills", "skills": ["mine"]},
+                    {"source": "owner/pack", "skills": ["one"]},
+                ],
+            }
+        )
+    )
+    _fake_chezmoi_config(tools, checkout, dest)
+
+    # PATH contains only fake chezmoi (no uv, no bunx).
+    result = rig(
+        "skills",
+        "sync",
+        env=dict(
+            os.environ,
+            PATH=str(tools),
+            HOME=str(dest),
+            USERPROFILE=str(dest),
+        ),
+    )
+
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert "Error: rig skills sync needs bunx to download skills" in result.stderr
+    assert "https://bun.sh/docs/installation" in result.stderr
+    assert "\x1b[" not in result.stderr
+    assert not (dest / ".agents").exists()
+    assert not (dest / ".claude").exists()
+
+
+def test_skills_sync_runs_natively_without_uv_on_path(tmp_path: Path):
+    tools = tmp_path / "bin"
+    checkout = tmp_path / "checkout"
+    dest = tmp_path / "dest"
+    tools.mkdir()
+    (checkout / "agents" / "skills" / "mine").mkdir(parents=True)
+    dest.mkdir()
+    (checkout / "agents" / "skills" / "mine" / "SKILL.md").write_text("custom v1")
+    (checkout / "agents" / "skills.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "sources": [
+                    {"source": "owner/pack", "skills": ["one"]},
+                    {"source": "./agents/skills", "skills": ["mine"]},
+                ],
+            }
+        )
+    )
+    _fake_chezmoi_config(tools, checkout, dest)
+    fake_bunx(tools)
+    write_upstream_skill(tools, "one", "downloaded v1")
+
+    # PATH has only fake chezmoi and fake bunx — no uv and no agents/skills.py.
+    result = rig(
+        "skills",
+        "sync",
+        env=dict(
+            os.environ,
+            PATH=str(tools),
+            HOME=str(dest),
+            USERPROFILE=str(dest),
+        ),
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "installed one" in result.stdout
+    assert "installed mine" in result.stdout
+    assert (dest / ".agents/skills/one/SKILL.md").read_text() == "downloaded v1"
+    assert (dest / ".agents/skills/mine/SKILL.md").read_text() == "custom v1"
+    assert (dest / ".claude/skills/one/SKILL.md").read_text() == "downloaded v1"
+    assert (dest / ".claude/skills/mine/SKILL.md").read_text() == "custom v1"
+
+
+def test_fatal_skills_errors_use_standard_error_format(tmp_path: Path):
+    tools = tmp_path / "bin"
+    checkout = tmp_path / "checkout"
+    dest = tmp_path / "dest"
+    tools.mkdir()
+    (checkout / "agents").mkdir(parents=True)
+    dest.mkdir()
+    _fake_chezmoi_config(tools, checkout, dest)
+    env = dict(os.environ, PATH=str(tools), HOME=str(dest), USERPROFILE=str(dest))
+
+    # Missing manifest (uninitialized checkout).
+    missing = rig("skills", "sync", env=env)
+    assert missing.returncode == 1
+    assert missing.stdout == ""
+    assert "Error: could not find skill selection manifest" in missing.stderr
+    assert "rig init" in missing.stderr
+
+    # Invalid manifest.
+    manifest = checkout / "agents" / "skills.json"
+    manifest.write_text('{"version": 2, "sources": []}')
+    invalid = rig("skills", "sync", env=env)
+    assert invalid.returncode == 1
+    assert invalid.stdout == ""
+    assert "Error: expected manifest version 1" in invalid.stderr
+
+    # Corrupted ownership state.
+    manifest.write_text('{"version": 1, "sources": []}')
+    state_file = dest / ".local/state/rig/skills.json"
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.write_text('{"version": 99, "skills": {}}')
+    corrupted = rig("skills", "sync", env=env)
+    assert corrupted.returncode == 1
+    assert corrupted.stdout == ""
+    assert "Error: invalid local state" in corrupted.stderr
+
+    # Stale writer lock.
+    state_file.unlink()
+    lock = state_file.with_suffix(".lock")
+    lock.write_text("another process")
+    locked = rig("skills", "sync", env=env)
+    assert locked.returncode == 1
+    assert locked.stdout == ""
+    assert "Error: Another sync or stale lock exists" in locked.stderr
+    assert lock.read_text() == "another process"
 
 
 def test_unresolvable_checkout_stops_with_recovery_step(tmp_path: Path):
     fake_tool(tmp_path, "chezmoi", exit_code=1)
-    fake_tool(tmp_path, "uv")
 
     result = rig("skills", "update", env=dict(os.environ, PATH=str(tmp_path)))
 
@@ -273,7 +470,6 @@ def test_unresolvable_checkout_stops_with_recovery_step(tmp_path: Path):
 
 def test_unreadable_checkout_paths_stop_with_recovery_step(tmp_path: Path):
     fake_tool(tmp_path, "chezmoi")  # Echoes its arguments instead of JSON.
-    fake_tool(tmp_path, "uv")
 
     result = rig("skills", "sync", env=dict(os.environ, PATH=str(tmp_path)))
 
@@ -289,65 +485,12 @@ def test_invalid_utf8_chezmoi_output_stops_with_recovery_step(tmp_path: Path):
         "chezmoi",
         "import sys\nsys.stdout.buffer.write(b'\\xff\\xfe')\n",
     )
-    fake_tool(tmp_path, "uv")
 
     result = rig("skills", "sync", env=dict(os.environ, PATH=str(tmp_path)))
 
     assert result.returncode == 1
     assert "chezmoi doctor" in result.stderr
     assert "Traceback" not in result.stderr
-
-
-def test_skills_resolves_working_tree_and_dest_dir_from_chezmoi_config(tmp_path: Path):
-    tools = tmp_path / "bin"
-    checkout = tmp_path / "checkout"
-    dest = tmp_path / "dest"
-    tools.mkdir()
-    (checkout / "agents").mkdir(parents=True)
-    dest.mkdir()
-    engine = checkout / "agents" / "skills.py"
-    engine.write_text("# stub engine\n")
-
-    fake_python_tool(
-        tools,
-        "chezmoi",
-        "import json, os, sys\n"
-        'if sys.argv[1:] != ["dump-config", "--format", "json"]:\n'
-        '    sys.exit(f"unexpected args: {sys.argv[1:]}")\n'
-        'print(json.dumps({"workingTree": os.environ["FAKE_TREE"], "destDir": os.environ["FAKE_DEST"]}))\n',
-    )
-    uv_log = tmp_path / "uv.json"
-    fake_python_tool(
-        tools,
-        "uv",
-        "import json, os, sys\n"
-        'with open(os.environ["FAKE_UV_LOG"], "w") as handle:\n'
-        "    json.dump(sys.argv[1:], handle)\n",
-    )
-
-    result = rig(
-        "skills",
-        "sync",
-        "--dry-run",
-        env=dict(
-            os.environ,
-            PATH=str(tools),
-            FAKE_TREE=str(checkout),
-            FAKE_DEST=str(dest),
-            FAKE_UV_LOG=str(uv_log),
-        ),
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert json.loads(uv_log.read_text()) == [
-        "run",
-        "--script",
-        str(engine),
-        "sync",
-        "--home",
-        str(dest),
-        "--dry-run",
-    ]
 
 
 def test_skills_help_exposes_sync_and_update_subcommands():
@@ -361,15 +504,3 @@ def test_skills_help_exposes_sync_and_update_subcommands():
     assert "--dry-run" in sync_help.stdout and "--adopt-existing" in sync_help.stdout
     assert update_help.returncode == 0, update_help.stderr
     assert "[skills]..." in update_help.stdout and "--dry-run" in update_help.stdout
-
-
-@needs_chezmoi_and_uv
-def test_uninitialized_checkout_stops_with_recovery_step(device: Device):
-    (device.checkout / "agents/skills.py").unlink()
-
-    result = device.rig("sync")
-
-    assert result.returncode == 1
-    assert "rig skills sync could not find the active Rig checkout" in result.stderr
-    assert "no skills engine at" in result.stderr
-    assert "rig init" in result.stderr
