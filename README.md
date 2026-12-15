@@ -28,8 +28,6 @@ chezmoi already manages a different one.
 
 If this device already has selected skills installed, follow
 [Adopt existing skills](#adopt-existing-skills) before the first apply.
-On Windows, see [PowerShell execution policy](#powershell-execution-policy)
-if the skill sync hook is blocked.
 
 ```sh
 rig diff
@@ -50,17 +48,19 @@ rig apply          # Apply locally and sync skills once
 chezmoi push       # Stage, commit, and push repo changes intentionally
 ```
 
-`rig diff` and `rig apply` delegate to chezmoi's active setup. Extra arguments
-pass through, for example `rig diff --exclude scripts`; a `--` separator is
-dropped, so write a target that starts with a dash as `./-name`. Output, prompts, and
-exit codes are chezmoi's. Plain `chezmoi diff` and `chezmoi apply` keep working
-without the `rig` CLI. Run `rig --help` for all commands and `rig --version`
-for the installed release.
+`rig diff` delegates to chezmoi's active setup. `rig apply` runs chezmoi to apply
+dotfiles and, if chezmoi exits 0, runs the built-in skills engine once in Python
+(`-n` / `--dry-run` previews both dotfiles and skills without writing anything).
+Extra arguments pass through to chezmoi; a `--` separator is dropped, so write a
+target that starts with a dash as `./-name`. If chezmoi fails or is interrupted,
+skills sync is skipped and `rig` exits with chezmoi's status. Plain `chezmoi diff`
+and `chezmoi apply` still work for dotfiles without syncing skills. Run `rig --help`
+for all commands and `rig --version` for the installed release.
 
-On another device, `rig update` pulls Rig, applies it, and syncs skills once
-without refreshing downloaded versions. To preview first, run
-`rig update --no-apply`, which only pulls, then `rig diff` and `rig apply`.
-`chezmoi update` and `chezmoi update --apply=false` do the same without the CLI.
+On another device, `rig update` pulls Rig, applies dotfiles via chezmoi, and runs
+built-in skills sync once without refreshing downloaded versions (`-n` / `--dry-run`
+previews both without writing). To pull without applying dotfiles or syncing skills,
+run `rig update --no-apply`, then `rig diff` and `rig apply`.
 Automatic commits, pushes, and background sync are disabled. Agents must not
 commit or push unless explicitly requested.
 
@@ -114,13 +114,15 @@ machine sets `sourceDir = "/home/lplata/Code/rig"`.
 
 ## Skills
 
-On each apply, chezmoi runs `agents/skills.py sync` through uv. Sync refreshes
-custom skills and uses Bun with `skills@latest` to fetch missing downloaded
-skills. Use an explicit update to refresh installed downloaded skills.
+The skills engine is built into the `rig` CLI. `rig apply` and `rig update` run
+it automatically after chezmoi succeeds, without chezmoi hook scripts or `uv`.
+Sync refreshes custom skills and uses Bun (`bunx`) with `skills@latest` only
+when fetching missing downloaded skills. Use an explicit update to refresh
+installed downloaded skills.
 
-`rig skills` runs the same engine from the active chezmoi checkout against its
-destination, so it works from any directory without applying dotfiles. It needs
-chezmoi, uv, and Bun.
+`rig skills` runs the built-in engine against the active chezmoi checkout and
+its destination, so it works from any directory without applying dotfiles. It
+needs chezmoi, plus Bun when downloading skills.
 
 ### Select and update skills
 
@@ -149,9 +151,7 @@ rig skills update --dry-run  # Check upstream without modifying installed copies
 ```
 
 Sync keeps installed downloaded versions; only `rig skills update` refreshes
-them. For automation, the script entry point remains available from the repo
-root: `uv run --script agents/skills.py sync [--dry-run]` and
-`uv run --script agents/skills.py update [--dry-run] [skill ...]`.
+them.
 
 ### Adopt existing skills
 
@@ -171,7 +171,7 @@ from the global skills CLI.
 
 ### Sync behavior
 
-- `chezmoi update` pulls Rig and applies the configuration.
+- `rig update` pulls Rig, applies dotfiles, and syncs skills.
 - Missing downloads fetch current upstream content. Exact version parity and
   revision pinning are deferred. New upstream skills require explicit selection.
 - Maintain ordinary copies of selected skills in both `~/.agents/skills/` and
@@ -223,9 +223,8 @@ without keeping a separate copy; Antigravity-only skills can still live in
 
 `agents/skills/unslop/SKILL.md` is the first custom skill, forked from the
 installed `cursor/plugins` version. Edit this source in rig, then run
-`chezmoi diff` and `chezmoi apply`. The diff shows the sync script, not a diff
-of custom skill contents; use Git to review source edits. Upstream skill updates
-no longer replace this custom selection.
+`rig apply` or `rig skills sync` (use Git to review source edits). Upstream
+skill updates no longer replace this custom selection.
 
 To fork another managed skill:
 
@@ -275,18 +274,7 @@ skills without changing their workflows.
 - Already-installed selections should reconcile offline. Missing skills offline
   are visible failures. First-time runtime/CLI bootstrap may need network access.
 
-### PowerShell execution policy
-
-On Windows, PowerShell must allow locally generated scripts. If the default
-policy blocks the skill sync hook, run
-`Set-ExecutionPolicy -Scope Process RemoteSigned` in the PowerShell session
-before running `chezmoi apply`. This setting expires when that session closes.
-
 ### State and recovery
-
-Chezmoi diffs will always show the after-script because it runs on every apply.
-Use `chezmoi diff --exclude scripts` or `chezmoi verify --exclude scripts` to
-check only managed configuration files.
 
 Local ownership and content hashes live at `~/.local/state/rig/skills.json`
 (on Windows, below the user home as well). Keep this state device-local.
@@ -332,7 +320,6 @@ the temporary repository through `RIG_RELEASE_SOURCE`; both are test hooks,
 not user settings. CI runs it on Ubuntu, native Windows, and a Fedora
 container.
 Locally, the integrations are skipped unless chezmoi, Git, and uv are
-installed. In CI, they always run. On Windows, the integration test uses the same
-PowerShell policy as `chezmoi apply`, and the ownership tests need permission
+installed. In CI, they always run. On Windows, the ownership tests need permission
 to create symlinks (Developer Mode or an elevated shell). Network installs are
 a separate integration check.

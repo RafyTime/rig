@@ -8,8 +8,6 @@ from pathlib import Path
 
 import pytest
 from helpers import (
-    RECORDING_SKILLS_ENGINE,
-    REPO,
     fake_python_tool,
     fake_tool,
     git,
@@ -288,13 +286,12 @@ def test_init_without_chezmoi_or_its_release_explains_how_to_recover(
     assert "Traceback" not in result.stderr
 
 
-# CI provisions all three, so a missing one fails there instead of skipping.
+# CI provisions both tools, so a missing one fails there instead of skipping.
 @pytest.mark.skipif(
     not (
-        os.environ.get("CI")
-        or all(shutil.which(tool) for tool in ("chezmoi", "git", "uv"))
+        os.environ.get("CI") or all(shutil.which(tool) for tool in ("chezmoi", "git"))
     ),
-    reason="chezmoi, git, and uv required",
+    reason="chezmoi and git required",
 )
 def test_fresh_device_installs_chezmoi_then_previews_before_applying(tmp_path: Path):
     """Run the documented init, diff, apply sequence against real tools."""
@@ -307,14 +304,22 @@ def test_fresh_device_installs_chezmoi_then_previews_before_applying(tmp_path: P
         for entry in os.environ["PATH"].split(os.pathsep)
         if not shutil.which("chezmoi", path=entry)
     )
-    if not (shutil.which("git", path=path) and shutil.which("uv", path=path)):
-        pytest.skip("git or uv shares a directory with chezmoi")
+    if not shutil.which("git", path=path):
+        pytest.skip("git shares a directory with chezmoi")
 
     source = tmp_path / "config repo"
-    (source / "agents").mkdir(parents=True)
+    (source / "agents/skills/mine").mkdir(parents=True)
+    (source / "home").mkdir(parents=True)
     (source / ".chezmoiroot").write_text("home\n")
-    shutil.copytree(REPO / "home/.chezmoiscripts", source / "home/.chezmoiscripts")
-    (source / "agents/skills.py").write_text(RECORDING_SKILLS_ENGINE)
+    (source / "agents/skills/mine/SKILL.md").write_text("custom v1")
+    (source / "agents/skills.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "sources": [{"source": "./agents/skills", "skills": ["mine"]}],
+            }
+        )
+    )
     (source / "home/dot_example").write_text("configuration")
     git("init", "--quiet", cwd=source)
     git("add", ".", cwd=source)
@@ -330,7 +335,6 @@ def test_fresh_device_installs_chezmoi_then_previews_before_applying(tmp_path: P
         PATH=path,
         HOME=str(home),
         USERPROFILE=str(home),
-        UV_CACHE_DIR=str(tmp_path / "uv"),
         RIG_CHEZMOI_RELEASES_URL=releases,
     )
     repo = source.as_uri()
@@ -356,5 +360,5 @@ def test_fresh_device_installs_chezmoi_then_previews_before_applying(tmp_path: P
 
     assert applied.returncode == 0, applied.stdout + applied.stderr
     assert (home / ".example").read_text() == "configuration"
-    sync_calls = home / ".local/share/chezmoi/agents/sync-calls.log"
-    assert len(sync_calls.read_text().splitlines()) == 1
+    assert (home / ".agents/skills/mine/SKILL.md").read_text() == "custom v1"
+    assert (home / ".claude/skills/mine/SKILL.md").read_text() == "custom v1"

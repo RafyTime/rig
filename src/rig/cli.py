@@ -56,17 +56,32 @@ def root(
     pass
 
 
-def delegate(command: str, args: list[str], needs: tuple[tools.Tool, ...] = ()) -> None:
-    show_release_notice()
+def _run_chezmoi(command: str, args: Sequence[str]) -> int:
     try:
-        # Check chezmoi before extra hook tools so a bare device reports chezmoi first.
         executable = tools.find(command, "chezmoi")
-        for tool in needs:
-            tools.find(command, tool)
-        code = chezmoi.run(command, *args, executable=executable)
+        return chezmoi.run(command, *args, executable=executable)
     except tools.DependencyError as error:
         fail(error)
-    raise typer.Exit(code)
+
+
+def _sync_skills(command: str, *, dry_run: bool = False) -> int:
+    try:
+        checkout = chezmoi.inspect(command)
+        report = skills_engine.sync(
+            checkout.working_tree,
+            checkout.dest_dir,
+            dry_run=dry_run,
+            confirm=confirm_skill_removals,
+            on_download=download_status,
+        )
+    except (
+        tools.DependencyError,
+        chezmoi.ChezmoiError,
+        skills_engine.SkillsError,
+    ) as error:
+        fail(error)
+    render_skills_report(report)
+    return report.exit_code
 
 
 # Extra arguments pass through to chezmoi, e.g. `rig diff --exclude scripts`.
@@ -76,13 +91,29 @@ PASSTHROUGH = {"allow_extra_args": True, "ignore_unknown_options": True}
 @app.command(context_settings=PASSTHROUGH)
 def diff(context: typer.Context) -> None:
     """Preview pending dotfile changes without writing anything."""
-    delegate("diff", context.args)
+    show_release_notice()
+    raise typer.Exit(_run_chezmoi("diff", context.args))
 
 
 @app.command(context_settings=PASSTHROUGH)
-def apply(context: typer.Context) -> None:
-    """Apply dotfiles, then sync skills once through the chezmoi hook."""
-    delegate("apply", context.args, needs=("uv",))
+def apply(
+    context: typer.Context,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "-n",
+            "--dry-run",
+            help="Preview dotfile and skill changes without writing anything.",
+        ),
+    ] = False,
+) -> None:
+    """Apply dotfiles, then sync skills once."""
+    show_release_notice()
+    args = ["--dry-run", *context.args] if dry_run else context.args
+    code = _run_chezmoi("apply", args)
+    if code != 0:
+        raise typer.Exit(code)
+    raise typer.Exit(_sync_skills("apply", dry_run=dry_run))
 
 
 @app.command(context_settings=PASSTHROUGH)
@@ -94,15 +125,26 @@ def update(
             "--no-apply", help="Pull only; leave dotfiles and skills untouched."
         ),
     ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "-n",
+            "--dry-run",
+            help="Preview dotfile and skill changes without writing anything.",
+        ),
+    ] = False,
 ) -> None:
-    """Pull Rig, then apply it and sync skills once through the chezmoi hook."""
+    """Pull Rig, then apply dotfiles and sync skills once."""
+    show_release_notice()
+    args = ["--dry-run", *context.args] if dry_run else list(context.args)
     if no_apply:
-        # Without apply, chezmoi runs no scripts, so the skill sync hook stays idle.
         # Last so a passed-through --apply cannot override it; chezmoi keeps the
         # last value of a repeated flag.
-        delegate("update", [*context.args, "--apply=false"])
-    else:
-        delegate("update", context.args, needs=("uv",))
+        args.append("--apply=false")
+    code = _run_chezmoi("update", args)
+    if code != 0 or no_apply:
+        raise typer.Exit(code)
+    raise typer.Exit(_sync_skills("update", dry_run=dry_run))
 
 
 @app.command()

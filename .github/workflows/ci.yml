@@ -46,9 +46,10 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           home="$RUNNER_TEMP/fresh-home" config="$RUNNER_TEMP/fresh-config"
-          mkdir -p "$home" "$config/home"
+          mkdir -p "$home" "$config/home" "$config/agents"
           echo home > "$config/.chezmoiroot"
           echo configured > "$config/home/dot_example"
+          echo '{"version": 1, "sources": []}' > "$config/agents/skills.json"
           git -C "$config" init --quiet
           git -C "$config" add .
           git -C "$config" -c user.name=CI -c user.email=ci@example.invalid commit --quiet -m config
@@ -72,9 +73,10 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $fresh = Join-Path $env:RUNNER_TEMP 'fresh-home'
           $config = Join-Path $env:RUNNER_TEMP 'fresh-config'
-          New-Item -ItemType Directory -Force $fresh, (Join-Path $config 'home') | Out-Null
+          New-Item -ItemType Directory -Force $fresh, (Join-Path $config 'home'), (Join-Path $config 'agents') | Out-Null
           Set-Content (Join-Path $config '.chezmoiroot') 'home'
           Set-Content (Join-Path $config 'home/dot_example') 'configured'
+          Set-Content (Join-Path $config 'agents/skills.json') '{"version": 1, "sources": []}'
           git -C $config init --quiet
           git -C $config add .
           git -C $config -c user.name=CI -c user.email=ci@example.invalid commit --quiet -m config

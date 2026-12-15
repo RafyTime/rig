@@ -16,24 +16,11 @@ REPO = Path(__file__).parents[1]
 # Strip them so tests always check rig's plain redirected output.
 COLOR_OVERRIDES = {"FORCE_COLOR", "PY_COLORS", "GITHUB_ACTIONS"}
 
-# CI provisions both tools, so a missing one fails there instead of skipping.
+# CI provisions chezmoi, so a missing binary fails there instead of skipping.
 needs_chezmoi = pytest.mark.skipif(
     not (os.environ.get("CI") or shutil.which("chezmoi")),
     reason="chezmoi required",
 )
-needs_chezmoi_and_uv = pytest.mark.skipif(
-    not (os.environ.get("CI") or (shutil.which("chezmoi") and shutil.which("uv"))),
-    reason="chezmoi and uv required",
-)
-
-RECORDING_SKILLS_ENGINE = """\
-import json
-import sys
-from pathlib import Path
-
-with Path(__file__).with_name("sync-calls.log").open("a") as log:
-    print(json.dumps(sys.argv[1:]), file=log)
-"""
 
 # Stands in for `bunx skills@latest add <source> --skill <names...> ...`: copies
 # each requested skill from the test's upstream folder and logs the request.

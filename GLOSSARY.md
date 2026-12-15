@@ -29,7 +29,7 @@ An installed skill that is absent from the shared skill selection and remains ou
 The local clone of the configuration repository that chezmoi manages on a device, set up by `rig init`.
 
 **Skills engine**:
-The script in the active checkout that syncs and updates installed skills against the skill selection.
+The built-in module in the `rig` CLI that syncs and updates installed skills against the skill selection.
 
 **CLI upgrade**:
 Replacing the installed `rig` CLI with a newer stable release through `rig self update`, independent of the active checkout and installed skills.
