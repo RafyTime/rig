@@ -419,6 +419,33 @@ class SkillsTest(unittest.TestCase):
         _, stderr = render(report)
         self.assertIn("source changed", stderr)
 
+    def test_missing_owned_copies_reinstall_from_changed_source(self):
+        self.assertEqual(self.run_reconcile()[0].exit_code, 0)
+        roots = (self.root, self.claude_root)
+        states = (self.state_file, self.claude_state_file)
+        baselines = [path.read_bytes() for path in states]
+        for root in roots:
+            shutil.rmtree(root / "one")
+        self.write_skill(self.repo / "custom" / "one", "my custom version")
+        self.set_manifest({"./custom": ["one"]})
+
+        report, _, _ = self.run_reconcile(dry_run=True)
+        self.assertEqual(report.exit_code, 0, render(report))
+        self.assertEqual([o.action for o in report.outcomes], ["would_install"] * 2)
+        self.assertEqual([path.read_bytes() for path in states], baselines)
+        for root in roots:
+            self.assertFalse((root / "one").exists())
+
+        report, _, _ = self.run_reconcile()
+        self.assertEqual(report.exit_code, 0, render(report))
+        for root, state in zip(roots, states, strict=True):
+            self.assertEqual(
+                (root / "one" / "SKILL.md").read_text(), "my custom version"
+            )
+            self.assertEqual(
+                self.read_json(state)["skills"]["one"]["source"], "local:custom/one"
+            )
+
     def test_custom_source_changes_refresh_but_local_edits_conflict(self):
         custom = self.write_skill(self.repo / "custom" / "mine")
         self.set_manifest({"./custom": ["mine"]})
