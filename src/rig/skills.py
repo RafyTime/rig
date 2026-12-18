@@ -370,7 +370,11 @@ def _publish(
         if (_linked(target) and not migrating) or (
             had_target
             and not migrating
-            and (old_record is None or _digest(target) != old_record["digest"])
+            and (
+                old_record is None
+                or old_record["source"] != record["source"]
+                or _digest(target) != old_record["digest"]
+            )
         ):
             raise ValueError("installation changed during download; preserved")
         if had_target:
@@ -512,8 +516,9 @@ def _reconcile_destination(
             migrating = expected_link is not None and _matches_link(
                 target, expected_link
             )
+            target_exists = _exists_or_linked(target)
             installed_digest = (
-                None if migrating or not _exists_or_linked(target) else _digest(target)
+                None if migrating or not target_exists else _digest(target)
             )
             if (
                 previous
@@ -555,7 +560,7 @@ def _reconcile_destination(
                 else None
             )
 
-            if previous and previous["source"] != source:
+            if previous and previous["source"] != source and target_exists:
                 can_transfer = (
                     adopt_existing
                     and local is not None
