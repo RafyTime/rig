@@ -5,6 +5,7 @@
       "source": "./agents/skills",
       "skills": [
         "code-review",
+        "pr-media",
         "pwa-audit",
         "repo-review",
         "unslop",
