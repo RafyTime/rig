@@ -48,11 +48,12 @@ Leave out what the diff, commits, or tool output already show, and how you did t
 ## Coding Preferences
 
 - Keep things simple. Channel "yagni" energy unless told otherwise.
+- Prefer deep modules with small interfaces, explicit injectable dependencies, and types that make illegal states unrepresentable.
 - Enforce strict type safety: avoid untyped escape hatches (like `any` or unchecked casts), prefer inferred and derived types so changes propagate through the type system, and avoid functions that only wrap a type assertion.
 - Don't be scared to propose bold ideas if they can meaningfully benefit our work.
 - Tests are good! Endless smoke tests, "regression tests" for feature deletion, etc, much less good. Tests should be focused, not slop.
 - Use concise comments to explain intent or non-obvious behavior, and keep them current & in sync with relevant ADRs (if any).
-- Make failure modes explicit. Handle errors where recovery is possible; otherwise propagate them with useful context. Avoid silent failures.
+- Fail fast at boundaries ("parse, don't validate"). Make failure modes explicit: handle errors where recovery is possible, otherwise propagate them with useful context instead of swallowing them.
 
 ### Tooling
 
