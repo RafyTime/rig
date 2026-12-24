@@ -24,7 +24,7 @@ choose Light or Standard from the completed diff and the implementer's
 assessment. For an integration branch, assess the branch as a whole.
 
 - **Light** uses one fresh reviewer for both axes. Prefer the implementer's model or the configured default. Use for bounded changes with clear acceptance criteria and little interaction with shared state.
-- **Standard** starts with a fresh reviewer using the implementer's model for both axes. It then uses two independent reviewers selected by the defaults in the applicable agent instructions, one for Standards and one for Spec. Use for stateful, cross-cutting, or uncertain changes, including persistence, offline recovery, or concurrent updates.
+- **Standard** starts with a fresh combined reviewer using the implementer's model for both axes. It then runs two independent focused reviewers (one for Standards, one for Spec) that both use the same model—the highest-ranked available model in the configured pool other than the implementer's model. Use for stateful, cross-cutting, or uncertain changes, including persistence, offline recovery, or concurrent updates.
 - **Deep** uses every available model in the configured pool. Each reviews both axes independently, with extra attention to the highest-risk behavior. Use on explicit request.
 
 Read the applicable agent instructions for the reviewer pool, model preferences,
@@ -141,10 +141,13 @@ and gate result.
   changes since the last candidate, and evidence for fixes or objections. Ask
   which findings are resolved or open, what regressed, and for a new verdict
   and score.
-  Recheck other assignments in the same round if their evidence changed.
-- **Stop after up to three reruns.** Stop sooner if the gate passes with no
-  actionable findings or if there are no new changes or evidence. If the gate
-  still fails, report it and leave completion pending.
+  Reuse the same reviewer model for each assignment across reruns (only swap
+  if that model becomes unavailable). Recheck other assignments in the same
+  round if their evidence changed.
+- **Stop after 3 total review rounds (1 initial review + up to 2 reruns; the full Standard sequence counts as round 1).**
+  Stop sooner if the gate passes with no actionable findings or if there are
+  no new changes or evidence. If the gate still fails, report it and leave
+  completion pending.
 - **Escalate consequential disagreements.** Give the user the evidence and
   decision needed for unresolved findings, including disputed blockers,
   plausible low-confidence concerns with serious impact, and fixes that would
