@@ -48,9 +48,8 @@ Leave out what the diff, commits, or tool output already show, and how you did t
 ## Coding Preferences
 
 - Keep things simple. Channel "yagni" energy unless told otherwise.
-- Typesafety is useful, take advantage of it.
+- Enforce strict type safety: avoid untyped escape hatches (like `any` or unchecked casts), prefer inferred and derived types so changes propagate through the type system, and avoid functions that only wrap a type assertion.
 - Don't be scared to propose bold ideas if they can meaningfully benefit our work.
-- Be careful with destructive actions that are not explicitly requested by the user.
 - Tests are good! Endless smoke tests, "regression tests" for feature deletion, etc, much less good. Tests should be focused, not slop.
 - Use concise comments to explain intent or non-obvious behavior, and keep them current & in sync with relevant ADRs (if any).
 - Make failure modes explicit. Handle errors where recovery is possible; otherwise propagate them with useful context. Avoid silent failures.
@@ -60,12 +59,6 @@ Leave out what the diff, commits, or tool output already show, and how you did t
 - Use `uv` for Python dependency management, environments, and running scripts and tools.
 - For JavaScript and TypeScript, prefer Vite+ (`vp`) where supported; otherwise use Bun for dependency management and running scripts and tools.
 - If these tools cannot support a required workflow, explain the limitation before using an alternative. Keep existing lockfiles and package-manager configuration unless a migration is requested.
-
-### TypeScript
-
-- Write TypeScript that Matt Pocock and Theo Browne would be proud of.
-- Avoid `any`. Prefer inferred and derived types so changes propagate through the type system.
-- Avoid functions that only wrap a type assertion.
 
 ## Questions are read-only
 
