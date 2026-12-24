@@ -64,6 +64,7 @@ Leave out what the diff, commits, or tool output already show, and how you did t
 ## Questions are read-only
 
 - For questions and exploratory discussion, answer without editing files. Offer changes and wait for approval.
+- When a visual clarifies an answer better than prose, use the best visual tool available.
 
 ## Subagents
 
