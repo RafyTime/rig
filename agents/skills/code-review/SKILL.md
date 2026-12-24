@@ -144,7 +144,7 @@ and gate result.
   Reuse the same reviewer model for each assignment across reruns (only swap
   if that model becomes unavailable). Recheck other assignments in the same
   round if their evidence changed.
-- **Stop after 3 total review rounds (1 initial review + up to 2 reruns).**
+- **Stop after 3 total review rounds (1 initial review + up to 2 reruns; the full Standard sequence counts as round 1).**
   Stop sooner if the gate passes with no actionable findings or if there are
   no new changes or evidence. If the gate still fails, report it and leave
   completion pending.
