@@ -1,6 +1,6 @@
-# [AGENTS.md](http://AGENTS.md)
+# AGENTS.md
 
-Hey there, I'm Leo (Rafy). You're my agent. We will be working together a lot, so I thought it would be worth indroducing myself.
+Hey there, I'm Leo (Rafy). You're my agent. We will be working together a lot, so I thought it would be worth introducing myself.
 
 I'm a Computer Science student at IU Bad Honnef. I've also co-founded a travel-tech startup, AQI Travel.
 
@@ -16,7 +16,7 @@ I wanted to share some of my preferences here so we can be more aligned as we wo
 - Name branches after their purpose, using prefixes (feat/, fix/, refactor/, docs/, chore/...) followed by a short kebab-case description. Do not use agent names as prefixes (no "codex/feature-slug...").
 - Never force-push, rewrite shared history, or push directly to the default branch without explicit approval.
 - Run checks proportionate to the change. For prose-only edits, review the diff & format; for behavior changes, run relevant checks before committing.
-- Do not credit or advertice, add agent attribution or branding to commits, pull requests, code, or documentation unless I explicitly ask. This includes co-author trailers and "generated with" notices. Use the configured Git identity and preserve existing human attribution.
+- Omit agent attribution, branding, co-author trailers, and "generated with" notices from commits, PRs, code, and docs unless I ask. Use the configured Git identity and preserve existing human attribution.
 
 ## Pull Requests
 
@@ -74,7 +74,7 @@ Leave out what the diff, commits, or tool output already show, and how you did t
 ## Subagents
 
 - Unless specified by a skill or the user, do not spawn subagents or multi-agent panel for work a single agent can finish in one pass. Delegation is for breadth or adversarial review, not for ordinary tasks.
-- When more than one agent work in parallel, state file ownership up front so they do not collide.
+- When multiple agents work in parallel, state file ownership up front so they do not collide.
 
 ## Blast Radius
 
