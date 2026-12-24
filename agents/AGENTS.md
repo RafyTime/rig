@@ -27,8 +27,8 @@ I wanted to share some of my preferences here so we can be more aligned as we wo
 
 ## Code Review and Council
 
-- Council: GPT Sol (`gpt-6.2-sol`), Claude Opus (`claude-opus-5-5`), Gemini Neon (`gemini-4-neon`).
-- Code Review: Default to Sol. When Sol is the implementer, prefer Neon, then Opus. Spread additional assignments across available providers. Default to Medium for code review and High for Council.
+- Council: GPT Sol, Claude Opus, Gemini Neon (pick the latest available release of each).
+- Code Review: Ranked pool is Sol, Opus, Neon (Medium effort; High for Full Council). For external reviewers, pick the highest-ranked model other than the implementer's model.
 - For implementation reviews, pass the starting commit and source ticket or spec to `code-review` and follow its completion guidance.
 
 ## Reporting Back
