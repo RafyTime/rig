@@ -21,6 +21,7 @@ I wanted to share some of my preferences here so we can be more aligned as we wo
 ## Pull Requests
 
 - Follow the repo's PR title and body conventions where defined. Otherwise, use a Gitmoji, an optional scope in parentheses, and a short plain-language title.
+- Prefer merge commits over squash or rebase merges unless repository-specific instructions explicitly say otherwise.
 - Before merging an approved PR, check that the repo's default merge commit title uses `PR_TITLE`. If set, merge as-is; otherwise, tell me and offer to enable it or ask me to.
 - For PR evidence, rerun the same reproduction for bugs, record motion or timing where relevant, report base vs. branch measurements under the same workload for performance changes, and state what you couldn't verify.
 - Watch PRs you open until the latest pushed commit is mergeable or you need my input. Address CI failures and actionable code review feedback. After pushing a fix, reply in the review thread with what changed and the commit, then resolve it. Leave threads that need a decision open.
